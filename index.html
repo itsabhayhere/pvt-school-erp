@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SchoolERP — Enterprise Campus Management</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ea580c'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='14' fill='white'%3EPS%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- LOGIN VIEW -->
+  <div id="login-view" class="login-screen">
+    <div class="login-layout">
+      <div class="login-brand-pane">
+        <div class="login-brand-top">
+          <div class="brand-header">
+            <div class="brand-badge">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>
+            </div>
+            <div>
+              <div class="brand-name">SchoolERP Enterprise</div>
+              <div class="brand-sub">perf-school.lvh.me &bull; Tenant Workspace</div>
+            </div>
+          </div>
+          <div class="tenant-status-pill">
+            <span class="status-dot green"></span>
+            <span>All campus services operational</span>
+          </div>
+        </div>
+
+        <div class="login-hero">
+          <div class="login-eyebrow">Academic Year 2026–2027</div>
+          <h2>Unified Academic, Finance &amp; Campus Operations.</h2>
+          <p class="muted">Role-based campus administration for multi-section attendance, exam tabulation, automated fee billing, and general ledger accounting.</p>
+
+          <div class="login-metrics-grid">
+            <div class="login-metric">
+              <div class="login-metric-val">5,000</div>
+              <div class="login-metric-lbl">Active Students</div>
+            </div>
+            <div class="login-metric">
+              <div class="login-metric-val">99.98%</div>
+              <div class="login-metric-lbl">Ledger Integrity</div>
+            </div>
+            <div class="login-metric">
+              <div class="login-metric-val">7 Roles</div>
+              <div class="login-metric-lbl">RBAC Scopes</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="login-brand-footer">
+          <span>Performance School &bull; Dhaka Campus</span>
+          <span class="mono">v2.4.0-ent</span>
+        </div>
+      </div>
+
+      <div class="login-form-pane">
+        <div class="login-card">
+          <div class="login-card-head">
+            <h1>Sign in to Performance School</h1>
+            <p class="muted">Select a persona below for instant role-scoped preview, or sign in with credentials.</p>
+          </div>
+
+          <div class="field">
+            <label>Quick Role Switcher (Demo Sandbox)</label>
+            <div class="role-grid" id="quick-role-buttons"></div>
+          </div>
+
+          <div class="divider-label"><span>or continue with email</span></div>
+
+          <form id="login-form" class="stack-sm">
+            <div class="field">
+              <label for="login-email">Work Email</label>
+              <input id="login-email" type="email" value="perf-owner@perf.test" required />
+            </div>
+            <div class="field">
+              <label for="login-password">Password</label>
+              <input id="login-password" type="password" value="password123" required />
+            </div>
+            <button type="submit" class="btn btn-primary btn-full btn-lg">Sign in to Workspace</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- APP SHELL -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="school-badge" id="sidebar-school-badge">PS</div>
+        <div class="school-meta">
+          <div class="school-title" id="sidebar-school-name">Performance School</div>
+          <div class="school-role" id="sidebar-role-label">School Owner / Admin</div>
+        </div>
+        <span class="session-chip" title="Current Academic Session">AY26</span>
+      </div>
+
+      <div class="sidebar-search">
+        <div class="search-input-wrap">
+          <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input type="text" id="menu-search" placeholder="Filter navigation..." />
+        </div>
+      </div>
+
+      <nav class="sidebar-nav" id="sidebar-nav"></nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-status">
+          <span class="status-dot green"></span>
+          <span>perf-school.lvh.me</span>
+        </div>
+        <span class="mono muted" style="font-size:11px;">Live</span>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar" aria-label="Toggle sidebar">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+          </button>
+          <div class="breadcrumbs" id="breadcrumbs"></div>
+        </div>
+
+        <div class="topbar-right">
+          <button class="cmd-trigger" id="cmd-palette-btn" title="Quick search & command palette (Cmd+K)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <span>Jump to screen or record...</span>
+            <kbd>⌘K</kbd>
+          </button>
+
+          <div class="topbar-divider"></div>
+
+          <select id="role-switcher" class="select-sm" title="Switch role preview"></select>
+
+          <button class="icon-btn" id="theme-toggle" title="Toggle light/dark theme" aria-label="Toggle light or dark theme"></button>
+          <button class="icon-btn has-badge" id="notif-btn" title="Notifications" aria-label="Open notifications">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            <span class="notif-dot" id="notif-dot"></span>
+          </button>
+
+          <div class="user-chip" id="user-chip">
+            <span class="avatar" id="user-avatar">PO</span>
+            <div class="user-chip-meta">
+              <span class="user-name" id="user-name">Perf Owner</span>
+            </div>
+          </div>
+          <button class="icon-btn" id="logout-btn" title="Sign out" aria-label="Sign out">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <main class="content" id="main-content"></main>
+    </div>
+  </div>
+
+  <!-- COMMAND PALETTE -->
+  <div id="cmd-backdrop" class="modal-backdrop hidden">
+    <div class="cmd-card">
+      <div class="cmd-input-row">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="cmd-input" type="text" placeholder="Type a module, student name, invoice #, or action..." autocomplete="off" />
+        <kbd>ESC</kbd>
+      </div>
+      <div id="cmd-results" class="cmd-results"></div>
+    </div>
+  </div>
+
+  <!-- MODAL -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="modal-title">Modal</h2>
+          <p id="modal-desc" class="muted"></p>
+        </div>
+        <button class="icon-btn" id="modal-close" aria-label="Close modal">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- SLIDE-OVER INSPECTOR DRAWER -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden">
+    <div class="drawer-panel">
+      <div class="drawer-header">
+        <div>
+          <div id="drawer-eyebrow" class="drawer-eyebrow">Record Details</div>
+          <h2 id="drawer-title">Inspect</h2>
+        </div>
+        <button class="icon-btn" id="drawer-close" aria-label="Close details drawer">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </div>
+  </div>
+
+  <!-- TOASTS -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="data.js" defer></script>
+  <script src="app.js" defer></script>
+</body>
+</html>
