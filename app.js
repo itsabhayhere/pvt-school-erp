@@ -1,4 +1,43 @@
 (function () {
+  const DB_STORAGE_KEY = "school-erp-mock-db-v1";
+  const seedDatabase = window.DB;
+  let persistenceWarning = null;
+  let persistenceWarningShown = false;
+  try {
+    const savedDatabase = window.localStorage.getItem(DB_STORAGE_KEY);
+    if (savedDatabase) {
+      const parsed = JSON.parse(savedDatabase);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Saved school data is not a valid database object.");
+      }
+      for (const [key, seedValue] of Object.entries(seedDatabase)) {
+        if (Array.isArray(seedValue) && !Array.isArray(parsed[key])) {
+          throw new Error(`Saved school data has an invalid ${key} collection.`);
+        }
+      }
+      window.DB = {
+        ...seedDatabase,
+        ...parsed,
+        school: { ...seedDatabase.school, ...parsed.school },
+      };
+    }
+  } catch (error) {
+    persistenceWarning = error;
+    console.error("Could not restore the browser's saved school demo data.", error);
+  }
+
+  function persistDatabase(db) {
+    if (persistenceWarning) return false;
+    try {
+      window.localStorage.setItem(DB_STORAGE_KEY, JSON.stringify(db));
+      return true;
+    } catch (error) {
+      persistenceWarning = error;
+      console.error("Could not save school demo data to this browser.", error);
+      return false;
+    }
+  }
+
   let currentRole = window.MOCK_ROLES[0];
   let currentRoute = "/dashboard";
   let expandedGroups = new Set(["academicSetup", "attendance", "exams", "students", "fees"]);
@@ -6,16 +45,22 @@
   let selectedIdCardStudent = window.DB.students[0].id;
   let selectedCertId = window.DB.certificates[0].id;
   let selectedFeeStudentId = "st-2";
+  let selectedFeeInvoiceId = null;
   let selectedExamMarkId = window.DB.exams[0].id;
   let selectedSubjectMark = "Mathematics";
   let selectedAttClass = "Class 10 — Section A";
   let shiftsRoomsTab = "rooms";
   let reportOpts = { showRank: true, showAttendance: true, showLegend: true };
   let lastReceipt = null;
+  let studentImportPreview = null;
   let notifUnread = true;
+  let lastMenuQuery = "";
+  let selectedAttDate = "2026-12-17";
 
   // Per-route table UI state (search, filter, sort)
   const tableState = {};
+  const searchCollapsedGroups = new Set();
+  const overlayReturnFocus = { command: null, modal: null, drawer: null };
 
   const $ = (id) => document.getElementById(id);
 
@@ -190,15 +235,47 @@
       canManageNotices: false,
     },
   };
+  const DENY_POLICY = {
+    routes: [],
+    canApproveLeaves: false,
+    canApproveFees: false,
+    canManageAcademics: false,
+    canManageNotices: false,
+  };
 
   function getPolicy(roleId = currentRole.id) {
-    return ROLE_POLICIES[roleId] || ROLE_POLICIES.admin;
+    return ROLE_POLICIES[roleId] || DENY_POLICY;
   }
 
   function canAccessRoute(roleId, route) {
     const p = getPolicy(roleId);
     if (p.routes === "*") return true;
     return p.routes.includes(route);
+  }
+
+  function canManageRoute(roleId, route) {
+    const writableRoutes = {
+      admin: [
+        "/dashboard/academics/sessions", "/dashboard/academics/classes", "/dashboard/academics/subjects",
+        "/dashboard/academics/curriculum", "/dashboard/academics/teachers", "/dashboard/academics/shifts-rooms",
+        "/dashboard/attendance/holidays", "/dashboard/exams", "/dashboard/exams/grading",
+        "/dashboard/students", "/dashboard/students/promotions", "/dashboard/guardians",
+        "/dashboard/staff", "/dashboard/staff/departments", "/dashboard/staff/designations",
+        "/dashboard/fees/setup", "/dashboard/notices", "/dashboard/communication/log", "/dashboard/communication/templates",
+        "/dashboard/admin/users", "/dashboard/admin/roles", "/dashboard/settings/domains",
+      ],
+      principal: [
+        "/dashboard/academics/sessions", "/dashboard/academics/classes", "/dashboard/academics/subjects",
+        "/dashboard/academics/curriculum", "/dashboard/academics/teachers", "/dashboard/academics/shifts-rooms",
+        "/dashboard/attendance/holidays", "/dashboard/exams", "/dashboard/exams/grading",
+        "/dashboard/students", "/dashboard/students/promotions", "/dashboard/guardians",
+        "/dashboard/staff", "/dashboard/staff/departments", "/dashboard/staff/designations",
+        "/dashboard/notices", "/dashboard/communication/log", "/dashboard/communication/templates",
+      ],
+      accountant: ["/dashboard/fees/setup", "/dashboard/communication/log"],
+      super_admin: ["/dashboard/admin/users", "/dashboard/admin/roles", "/dashboard/settings/domains"],
+    };
+    return (writableRoutes[roleId] || []).includes(route);
   }
 
   function isSelfServiceRole() {
@@ -270,9 +347,18 @@
   function toast(msg, type = "success") {
     const el = document.createElement("div");
     el.className = `toast ${type}`;
+    el.setAttribute("role", type === "error" ? "alert" : "status");
+    if (type === "error") el.setAttribute("aria-live", "assertive");
     el.innerHTML = `${svgIcon(type === "error" ? "notices" : "check", 15)}<span>${esc(msg)}</span>`;
+    const dismiss = document.createElement("button");
+    dismiss.className = "toast-dismiss";
+    dismiss.type = "button";
+    dismiss.setAttribute("aria-label", "Dismiss notification");
+    dismiss.textContent = "×";
+    dismiss.onclick = () => el.remove();
+    el.appendChild(dismiss);
     $("toast-container").appendChild(el);
-    setTimeout(() => el.remove(), 3200);
+    setTimeout(() => el.remove(), 5000);
   }
 
   function badgeHtml(val) {
@@ -293,28 +379,107 @@
     return `<span class="badge ${cls}">${esc(label)}</span>`;
   }
 
+  function rememberOverlayFocus(type) {
+    overlayReturnFocus[type] = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+
+  function restoreOverlayFocus(type) {
+    const target = overlayReturnFocus[type];
+    overlayReturnFocus[type] = null;
+    if (target?.isConnected && !target.closest(".hidden")) target.focus({ preventScroll: true });
+  }
+
+  function focusOverlay(overlay, preferredSelectors) {
+    const target = overlay.querySelector("[autofocus]")
+      || preferredSelectors.map((selector) => overlay.querySelector(selector)).find(Boolean)
+      || overlay;
+    target.focus({ preventScroll: true });
+  }
+
+  function focusMainHeading() {
+    const heading = $("main-content").querySelector("h1");
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+  }
+
+  function recordAuditEvent(action, entity) {
+    const now = new Date();
+    const pad = (part) => String(part).padStart(2, "0");
+    const timestamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    window.DB.auditLogs.unshift({
+      id: `au-${Date.now()}`,
+      action,
+      entity,
+      actor: currentRole.email || currentRole.name,
+      timestamp,
+    });
+  }
+
+  function formatLocalDate(date = new Date()) {
+    const pad = (part) => String(part).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
+  function recordLedgerEntry({ account, direction, description, amount, date }) {
+    const value = Number(amount);
+    const accountEntries = window.DB.ledger.filter((entry) => entry.account === account);
+    const firstEntry = [...accountEntries].sort((a, b) => String(a.date).localeCompare(String(b.date)))[0];
+    const firstEntryDelta = (Number(firstEntry?.amount) || 0) * (firstEntry?.direction === "income" ? 1 : -1);
+    const storedOpeningBalance = Number(window.DB.ledgerOpeningBalances?.[account]);
+    const openingBalance = Number.isFinite(storedOpeningBalance)
+      ? storedOpeningBalance
+      : (Number(firstEntry?.balanceAfter) || 0) - firstEntryDelta;
+    const entry = {
+      id: `led-${Date.now()}`,
+      date,
+      direction,
+      account,
+      description,
+      amount: value,
+      balanceAfter: 0,
+    };
+    window.DB.ledger.unshift(entry);
+    let runningBalance = openingBalance;
+    window.DB.ledger
+      .filter((item) => item.account === account)
+      .sort((a, b) => String(a.date).localeCompare(String(b.date)))
+      .forEach((item) => {
+        runningBalance += item.direction === "income" ? Number(item.amount) : -Number(item.amount);
+        item.balanceAfter = runningBalance;
+      });
+    return entry;
+  }
+
   function openModal(title, desc, html, onMount) {
+    rememberOverlayFocus("modal");
     $("modal-title").textContent = title;
     $("modal-desc").textContent = desc || "";
     $("modal-body").innerHTML = html;
     $("modal-backdrop").classList.remove("hidden");
     if (onMount) onMount();
+    focusOverlay($("modal-backdrop"), ["input:not([type='hidden'])", "select", "textarea", "button"]);
   }
 
   function closeModal() {
     $("modal-backdrop").classList.add("hidden");
+    restoreOverlayFocus("modal");
   }
 
   function openDrawer(eyebrow, title, html, onMount) {
+    rememberOverlayFocus("drawer");
     $("drawer-eyebrow").textContent = eyebrow || "Record Details";
     $("drawer-title").textContent = title || "Inspect";
     $("drawer-body").innerHTML = html;
     $("drawer-backdrop").classList.remove("hidden");
     if (onMount) onMount();
+    focusOverlay($("drawer-backdrop"), [".drawer-header button"]);
   }
 
   function closeDrawer() {
     $("drawer-backdrop").classList.add("hidden");
+    $("notif-btn").setAttribute("aria-expanded", "false");
+    restoreOverlayFocus("drawer");
   }
 
   $("modal-close").onclick = closeModal;
@@ -347,15 +512,17 @@
 
   // Command Palette
   function openCmdPalette() {
+    rememberOverlayFocus("command");
     $("cmd-backdrop").classList.remove("hidden");
     const inp = $("cmd-input");
     inp.value = "";
     renderCmdResults("");
-    setTimeout(() => inp.focus(), 20);
+    inp.focus({ preventScroll: true });
   }
 
   function closeCmdPalette() {
     $("cmd-backdrop").classList.add("hidden");
+    restoreOverlayFocus("command");
   }
 
   function renderCmdResults(q) {
@@ -467,10 +634,50 @@
       if ($("cmd-backdrop").classList.contains("hidden")) openCmdPalette();
       else closeCmdPalette();
     }
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !$("cmd-backdrop").classList.contains("hidden")) {
+      const items = Array.from($("cmd-results").querySelectorAll(".cmd-item"));
+      if (items.length) {
+        e.preventDefault();
+        const currentIndex = items.indexOf(document.activeElement);
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        const nextIndex = currentIndex < 0
+          ? (step > 0 ? 0 : items.length - 1)
+          : (currentIndex + step + items.length) % items.length;
+        items[nextIndex].focus();
+      }
+    }
     if (e.key === "Escape") {
-      closeCmdPalette();
-      closeModal();
-      closeDrawer();
+      if (!$("cmd-backdrop").classList.contains("hidden")) closeCmdPalette();
+      else if (!$("modal-backdrop").classList.contains("hidden")) closeModal();
+      else if (!$("drawer-backdrop").classList.contains("hidden")) closeDrawer();
+      return;
+    }
+    if (e.key === "Tab") {
+      const dialog = !$("cmd-backdrop").classList.contains("hidden")
+        ? $("cmd-backdrop").querySelector(".cmd-card")
+        : !$("modal-backdrop").classList.contains("hidden")
+        ? $("modal-backdrop").querySelector(".modal-card")
+        : !$("drawer-backdrop").classList.contains("hidden")
+        ? $("drawer-backdrop").querySelector(".drawer-panel")
+        : null;
+      if (!dialog) return;
+      const focusable = Array.from(dialog.querySelectorAll(
+        "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])"
+      )).filter((el) => !el.closest(".hidden") && el.getAttribute("aria-hidden") !== "true");
+      if (focusable.length === 0) {
+        e.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   });
 
@@ -493,8 +700,95 @@
     openDrawer(eyebrow, title, html);
   }
 
+  function confirmRequestDecision(kind, recordId, decision = "approved") {
+    const isLeave = kind === "leave";
+    const isApproval = decision === "approved";
+    const permitted = isLeave ? getPolicy().canApproveLeaves : getPolicy().canApproveFees;
+    const record = isLeave
+      ? window.DB.leaves.find((item) => item.id === recordId)
+      : window.DB.approvals.find((item) => item.id === recordId);
+
+    if (!permitted || !record || record.status !== "pending") {
+      toast("This request is no longer available for a decision.", "error");
+      return;
+    }
+
+    const detailRows = isLeave
+      ? [
+          ["Student", record.student],
+          ["Leave dates", `${record.fromDate} to ${record.toDate}`],
+          ["Reason", record.reason],
+        ]
+      : [
+          ["Student", record.student],
+          ["Adjustment", record.type],
+          ["Amount", fmtCurrency(record.amount)],
+          ["Reason", record.reason],
+        ];
+    const impact = isApproval
+      ? isLeave
+        ? "The request will be recorded as approved in the student's attendance history."
+        : "The requested adjustment will be approved for this student's fee account."
+      : "The request will be marked as declined. Add a reason so the family or staff member understands the decision.";
+
+    openModal(
+      `${isApproval ? "Approve" : "Decline"} ${isLeave ? "student leave" : "fee adjustment"}`,
+      isLeave
+        ? "Review the student's dates and reason before updating the attendance record."
+        : "Review the adjustment details before changing the student's account.",
+      `<form id="request-decision-form" class="approval-review">
+        <div class="approval-summary">
+          <strong class="approval-summary-title">Request details</strong>
+          <div class="approval-fields">
+            ${detailRows.map(([label, value]) => `<div><span class="muted">${esc(label)}</span><strong>${esc(value)}</strong></div>`).join("")}
+          </div>
+        </div>
+        <div class="approval-impact">
+          <strong>Decision impact</strong>
+          <p class="muted">${esc(impact)}</p>
+        </div>
+        ${isApproval ? "" : `<div class="field">
+          <label for="request-decision-note">Reason to share with the requester</label>
+          <textarea id="request-decision-note" required placeholder="Explain why this request is being declined"></textarea>
+        </div>`}
+        <div class="row approval-actions">
+          <button type="button" class="btn btn-outline" id="approval-cancel" autofocus>Keep pending</button>
+          <button type="submit" class="btn ${isApproval ? "btn-primary" : "btn-danger"}" id="approval-confirm">Confirm ${isApproval ? "approval" : "decline"}</button>
+        </div>
+      </form>`,
+      () => {
+        $("approval-cancel").onclick = closeModal;
+        $("request-decision-form").onsubmit = (event) => {
+          event.preventDefault();
+          const current = isLeave
+            ? window.DB.leaves.find((item) => item.id === recordId)
+            : window.DB.approvals.find((item) => item.id === recordId);
+          const stillPermitted = isLeave ? getPolicy().canApproveLeaves : getPolicy().canApproveFees;
+          if (!stillPermitted || !current || current.status !== "pending") {
+            closeModal();
+            toast("This request was already updated or your role can no longer process it.", "error");
+            return;
+          }
+          current.status = decision;
+          if (!isApproval) current.decisionNote = $("request-decision-note").value.trim();
+          recordAuditEvent(
+            `${isLeave ? "attendance.leave" : "fees.adjustment"}.${isApproval ? "approve" : "decline"}`,
+            `${isLeave ? "StudentLeaveRequest" : "FeeAdjustment"}:${current.id}`
+          );
+          closeModal();
+          const action = isApproval ? "approved" : "declined";
+          toast(isLeave ? `Leave ${action} for ${current.student}` : `Fee adjustment ${action} for ${current.student}`);
+          renderSidebar();
+          renderPage();
+          focusMainHeading();
+        };
+      }
+    );
+  }
+
   function loginAs(roleId) {
     currentRole = window.MOCK_ROLES.find((r) => r.id === roleId) || window.MOCK_ROLES[0];
+    $("login-error").classList.add("hidden");
     $("login-view").classList.add("hidden");
     $("app-shell").classList.remove("hidden");
     $("sidebar-role-label").textContent = currentRole.label;
@@ -507,6 +801,13 @@
 
   function initLogin() {
     updateThemeIcon();
+    ["login-email", "login-password"].forEach((id) => {
+      $(id).oninput = () => {
+        $("login-error").classList.add("hidden");
+        $("login-email").removeAttribute("aria-invalid");
+        $("login-password").removeAttribute("aria-invalid");
+      };
+    });
     const pills = $("quick-role-buttons");
     pills.innerHTML = window.MOCK_ROLES.map(
       (r) => `<button type="button" class="role-pill" data-role="${r.id}">
@@ -520,7 +821,26 @@
     $("login-form").onsubmit = (e) => {
       e.preventDefault();
       const email = $("login-email").value.trim().toLowerCase();
-      const found = window.MOCK_ROLES.find((r) => r.email === email) || window.MOCK_ROLES[0];
+      const password = $("login-password").value;
+      const found = window.MOCK_ROLES.find((r) => r.email.toLowerCase() === email);
+      const error = $("login-error");
+      error.classList.add("hidden");
+      $("login-email").removeAttribute("aria-invalid");
+      $("login-password").removeAttribute("aria-invalid");
+      if (!found) {
+        error.textContent = "No demo account matches this email. Select a role above or use an account email from the preview.";
+        error.classList.remove("hidden");
+        $("login-email").setAttribute("aria-invalid", "true");
+        $("login-email").focus();
+        return;
+      }
+      if (password !== "password123") {
+        error.textContent = "That password does not match the demo account. Use the preview password shown above.";
+        error.classList.remove("hidden");
+        $("login-password").setAttribute("aria-invalid", "true");
+        $("login-password").focus();
+        return;
+      }
       loginAs(found.id);
     };
 
@@ -538,12 +858,40 @@
       document.documentElement.classList.toggle("dark");
       updateThemeIcon();
     };
+    function closeMobileSidebar() {
+      $("sidebar").classList.remove("mobile-open");
+      $("sidebar-backdrop").classList.add("hidden");
+      $("toggle-sidebar").setAttribute("aria-expanded", "false");
+    }
+
+    function syncSidebarExpanded() {
+      if (window.innerWidth > 960) {
+        $("sidebar").classList.remove("mobile-open");
+        $("sidebar-backdrop").classList.add("hidden");
+        $("toggle-sidebar").setAttribute("aria-expanded", String(!$("sidebar").classList.contains("collapsed")));
+      } else {
+        $("toggle-sidebar").setAttribute("aria-expanded", String($("sidebar").classList.contains("mobile-open")));
+      }
+    }
+
+    syncSidebarExpanded();
+    window.addEventListener("resize", syncSidebarExpanded);
     $("toggle-sidebar").onclick = () => {
-      $("sidebar").classList.toggle("collapsed");
+      if (window.innerWidth <= 960) {
+        const isOpen = $("sidebar").classList.toggle("mobile-open");
+        $("sidebar-backdrop").classList.toggle("hidden", !isOpen);
+        $("toggle-sidebar").setAttribute("aria-expanded", String(isOpen));
+      } else {
+        const isCollapsed = $("sidebar").classList.toggle("collapsed");
+        $("toggle-sidebar").setAttribute("aria-expanded", String(!isCollapsed));
+      }
     };
+    $("sidebar-close").onclick = closeMobileSidebar;
+    $("sidebar-backdrop").onclick = closeMobileSidebar;
     $("notif-btn").onclick = () => {
       notifUnread = false;
       $("notif-dot").classList.add("hidden");
+      $("notif-btn").setAttribute("aria-expanded", "true");
       const db = window.DB;
       const policy = getPolicy();
       const pendingLeaves = db.leaves.filter((l) => l.status === "pending").length;
@@ -608,6 +956,10 @@
 
   function renderSidebar() {
     const q = ($("menu-search").value || "").trim().toLowerCase();
+    if (q !== lastMenuQuery) {
+      searchCollapsedGroups.clear();
+      lastMenuQuery = q;
+    }
     const nav = $("sidebar-nav");
     let html = "";
     for (const cat of window.NAV_CONFIG) {
@@ -617,7 +969,7 @@
           if (!canAccessRoute(currentRole.id, menu.route)) continue;
           if (q && !menu.label.toLowerCase().includes(q)) continue;
           const active = currentRoute === menu.route ? "active" : "";
-          catHtml += `<button class="nav-link ${active}" data-route="${menu.route}">
+          catHtml += `<button class="nav-link ${active}" data-route="${menu.route}" ${active ? 'aria-current="page"' : ""}>
             <span class="nav-item-label">${svgIcon(menu.id, 15)}<span>${esc(menu.label)}</span></span>
           </button>`;
         } else if (menu.items) {
@@ -627,18 +979,18 @@
             ? permitted.filter((i) => i.label.toLowerCase().includes(q) || menu.label.toLowerCase().includes(q))
             : permitted;
           if (filtered.length === 0) continue;
-          const isOpen = q ? true : expandedGroups.has(menu.id);
+          const isOpen = q ? !searchCollapsedGroups.has(menu.id) : expandedGroups.has(menu.id);
           catHtml += `
             <div>
-              <button class="nav-group-btn" data-group="${menu.id}">
+              <button class="nav-group-btn" data-group="${menu.id}" aria-expanded="${isOpen}" aria-controls="nav-sub-${menu.id}">
                 <span class="nav-item-label">${svgIcon(menu.id, 15)}<span>${esc(menu.label)}</span></span>
                 <span class="muted">${svgIcon(isOpen ? "chevronDown" : "chevronRight", 13)}</span>
               </button>
-              <div class="nav-sub ${isOpen ? "" : "hidden"}">
+              <div class="nav-sub ${isOpen ? "" : "hidden"}" id="nav-sub-${menu.id}">
                 ${filtered
                   .map((it) => {
                     const cnt = getRouteBadgeCount(it.route);
-                    return `<button class="nav-link ${currentRoute === it.route ? "active" : ""}" data-route="${it.route}">
+                    return `<button class="nav-link ${currentRoute === it.route ? "active" : ""}" data-route="${it.route}" ${currentRoute === it.route ? 'aria-current="page"' : ""}>
                       <span class="truncate">${esc(it.label)}</span>
                       ${cnt > 0 ? `<span class="nav-count">${cnt}</span>` : ""}
                     </button>`;
@@ -659,7 +1011,10 @@
     nav.querySelectorAll("[data-group]").forEach((el) => {
       el.onclick = () => {
         const g = el.dataset.group;
-        if (expandedGroups.has(g)) expandedGroups.delete(g);
+        if (q) {
+          if (searchCollapsedGroups.has(g)) searchCollapsedGroups.delete(g);
+          else searchCollapsedGroups.add(g);
+        } else if (expandedGroups.has(g)) expandedGroups.delete(g);
         else expandedGroups.add(g);
         renderSidebar();
       };
@@ -668,20 +1023,24 @@
 
   function renderBreadcrumbs() {
     const parts = currentRoute.replace(/^\/dashboard\/?/, "").split("/").filter(Boolean);
-    const items = [
-      `<span class="breadcrumb-link" id="bc-home">Dashboard</span>`,
-      ...parts.map((p, idx) =>
-        idx === parts.length - 1
-          ? `<span>/</span><strong>${esc(p.replace(/-/g, " "))}</strong>`
-          : `<span>/</span><span>${esc(p.replace(/-/g, " "))}</span>`
-      ),
-    ];
+    const items = parts.length === 0
+      ? [`<strong>Dashboard</strong>`]
+      : [
+          `<button type="button" class="breadcrumb-link" id="bc-home">Dashboard</button>`,
+          ...parts.map((p, idx) =>
+            idx === parts.length - 1
+              ? `<span>/</span><strong>${esc(p.replace(/-/g, " "))}</strong>`
+              : `<span>/</span><span>${esc(p.replace(/-/g, " "))}</span>`
+          ),
+        ];
     $("breadcrumbs").innerHTML = items.join(" ");
-    $("bc-home").onclick = () => navigate("/dashboard");
+    if ($("bc-home")) $("bc-home").onclick = () => navigate("/dashboard");
   }
 
   function navigate(route) {
     currentRoute = route;
+    if ($("sidebar")) $("sidebar").classList.remove("mobile-open");
+    if ($("sidebar-backdrop")) $("sidebar-backdrop").classList.add("hidden");
     // Auto-expand parent group of active route
     for (const cat of window.NAV_CONFIG) {
       for (const m of cat.menus) {
@@ -697,13 +1056,21 @@
   }
 
   function computeGrade(total) {
-    if (total >= 80) return { grade: "A+", gpa: "5.00" };
-    if (total >= 70) return { grade: "A", gpa: "4.00" };
-    if (total >= 60) return { grade: "A-", gpa: "3.50" };
-    if (total >= 50) return { grade: "B", gpa: "3.00" };
-    if (total >= 40) return { grade: "C", gpa: "2.00" };
-    if (total >= 33) return { grade: "D", gpa: "1.00" };
-    return { grade: "F", gpa: "0.00" };
+    const defaultScale = window.DB.grading.find((scale) => scale.isDefault && scale.isActive);
+    const bands = defaultScale?.bands || [
+      { grade: "A+", minScore: 80, gpa: 5 },
+      { grade: "A", minScore: 70, gpa: 4 },
+      { grade: "A-", minScore: 60, gpa: 3.5 },
+      { grade: "B", minScore: 50, gpa: 3 },
+      { grade: "C", minScore: 40, gpa: 2 },
+      { grade: "D", minScore: 33, gpa: 1 },
+      { grade: "F", minScore: 0, gpa: 0 },
+    ];
+    const band = bands.slice().sort((a, b) => Number(b.minScore) - Number(a.minScore))
+      .find((item) => total >= Number(item.minScore));
+    return band
+      ? { grade: band.grade, gpa: Number(band.gpa).toFixed(2) }
+      : { grade: "F", gpa: "0.00" };
   }
 
   // Enterprise Data Grid Component
@@ -717,7 +1084,11 @@
     filterKey,
     createLabel,
     createFields,
+    submitLabel,
     onCreate,
+    canEditRows = canManageRoute(currentRole.id, currentRoute),
+    editFields,
+    onUpdate,
     rowActions,
     extraActionsHtml,
     exportName,
@@ -800,9 +1171,9 @@
       <div class="table-shell">
         <div class="table-toolbar">
           <div class="table-toolbar-left">
-            <div class="search-input-wrap" style="width:240px;">
+            <div class="search-input-wrap crud-search-wrap">
               <span class="search-icon">${svgIcon("search", 14)}</span>
-              <input id="crud-search" type="text" value="${esc(state.q)}" placeholder="Search ${esc(title.toLowerCase())}..." />
+              <input id="crud-search" type="text" value="${esc(state.q)}" aria-label="Search ${esc(title.toLowerCase())}" placeholder="Search ${esc(title.toLowerCase())}..." />
             </div>
             ${
               filterValues.length > 1
@@ -829,11 +1200,14 @@
                   .map((c) => {
                     const align = c.type === "currency" ? "text-align:right;" : "";
                     const sorted = state.sortKey === c.key;
-                    return `<th class="sortable" data-sort="${esc(c.key)}" style="${align}">
+                    const sortLabel = sorted ? `${c.label}, currently sorted ${state.sortDir === "asc" ? "ascending" : "descending"}` : `Sort by ${c.label}`;
+                    return `<th aria-sort="${sorted ? (state.sortDir === "asc" ? "ascending" : "descending") : "none"}" style="${align}">
+                      <button type="button" class="table-sort-button" data-sort="${esc(c.key)}" aria-label="${esc(sortLabel)}">
                       <span class="row" style="gap:4px;${c.type === "currency" ? "justify-content:flex-end;" : ""}">
                         ${esc(c.label)}
                         <span style="opacity:${sorted ? "1" : "0.35"};">${svgIcon("sort", 11)}</span>
                       </span>
+                      </button>
                     </th>`;
                   })
                   .join("")}
@@ -849,7 +1223,7 @@
                   : filteredRows
                       .map((r) => {
                         const origIdx = rows.indexOf(r);
-                        return `<tr class="clickable-row" data-row-idx="${origIdx}">
+                        return `<tr class="clickable-row" data-row-idx="${origIdx}" tabindex="0" aria-label="Open record details for ${esc(r[columns[0].key] || title)}">
                           ${columns
                             .map((c) => {
                               const val = r[c.key];
@@ -886,6 +1260,7 @@
                           <td style="text-align:right" class="row-actions-cell">
                             <div class="row" style="justify-content:flex-end;">
                               ${rowActions ? rowActions(r, origIdx) : ""}
+                              ${canEditRows ? `<button type="button" class="btn btn-outline btn-xs" data-edit-row="${origIdx}">Edit</button>` : ""}
                               <button class="btn btn-ghost btn-xs" data-inspect="${origIdx}" title="Inspect record">${svgIcon("eye", 13)} View</button>
                             </div>
                           </td>
@@ -897,8 +1272,8 @@
           </table>
         </div>
         <div class="table-footer">
-          <span>Click any row to inspect full metadata</span>
-          <span class="mono">${esc(currentRoute)}</span>
+          <span>Select a row or use View to review the full school record.</span>
+          <span>Use column headings to sort the list.</span>
         </div>
       </div>
     `;
@@ -925,15 +1300,18 @@
       };
     });
 
-    $("main-content").querySelectorAll("th[data-sort]").forEach((th) => {
-      th.onclick = () => {
-        const k = th.dataset.sort;
+    $("main-content").querySelectorAll("button[data-sort]").forEach((button) => {
+      button.onclick = () => {
+        const k = button.dataset.sort;
         if (state.sortKey === k) state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
         else {
           state.sortKey = k;
           state.sortDir = "asc";
         }
         renderPage();
+        const nextSortButton = Array.from($("main-content").querySelectorAll("button[data-sort]"))
+          .find((item) => item.dataset.sort === k);
+        nextSortButton?.focus({ preventScroll: true });
       };
     });
 
@@ -949,11 +1327,106 @@
       };
     });
 
+    if (canEditRows) {
+      const fields = editFields || columns
+        .filter((column) => column.key !== "menuAccess")
+        .map((column) => {
+          const key = column.key;
+          if (column.type === "bool") return { name: key, label: column.label, type: "boolean", required: true };
+          if (column.type === "currency" || column.type === "progress") return { name: key, label: column.label, type: "number", min: 0, step: "0.01" };
+          if (column.type === "badge") {
+            const values = [...new Set(rows.map((row) => row[key]).filter((value) => value != null && value !== ""))].map(String);
+            const additionalOptions = {
+              status: ["active", "inactive", "invited", "pending", "approved", "rejected", "draft", "published", "cancelled", "archived"],
+              type: ["core", "elective", "optional", "compulsory", "waiver", "discount"],
+              subjectType: ["compulsory", "elective", "optional"],
+              channel: ["email", "sms", "cash", "card", "bank_slip", "mobile"],
+              role: window.MOCK_ROLES.map((role) => role.id),
+              audience: ["all", "staff", "students", "guardians"],
+              frequency: ["monthly", "quarterly", "yearly", "one_time"],
+            }[key] || [];
+            return { name: key, label: column.label, type: "select", options: [...new Set([...values, ...additionalOptions])] };
+          }
+          if (/date|startsOn|endsOn/i.test(key)) return { name: key, label: column.label, type: "date" };
+          if (["body", "description", "remarks"].includes(key)) return { name: key, label: column.label, type: "textarea" };
+          return { name: key, label: column.label, type: "text" };
+        });
+
+      $("main-content").querySelectorAll("[data-edit-row]").forEach((button) => {
+        button.onclick = (event) => {
+          event.stopPropagation();
+          const row = rows[Number(button.dataset.editRow)];
+          if (!row) return;
+          const formFields = fields.map((field, index) => {
+            const fieldId = `edit-row-field-${index}`;
+            const value = row[field.name] ?? "";
+            if (field.type === "boolean") {
+              return `<div class="field"><label for="${fieldId}">${esc(field.label)}</label><select id="${fieldId}" name="${esc(field.name)}" required><option value="true" ${value ? "selected" : ""}>Yes</option><option value="false" ${!value ? "selected" : ""}>No</option></select></div>`;
+            }
+            if (field.type === "select") {
+              return `<div class="field"><label for="${fieldId}">${esc(field.label)}</label><select id="${fieldId}" name="${esc(field.name)}" ${field.required ? "required" : ""}>${(field.options || []).map((option) => `<option value="${esc(option)}" ${String(value) === String(option) ? "selected" : ""}>${esc(String(option).replace(/_/g, " "))}</option>`).join("")}</select></div>`;
+            }
+            if (field.type === "textarea") {
+              return `<div class="field"><label for="${fieldId}">${esc(field.label)}</label><textarea id="${fieldId}" name="${esc(field.name)}" ${field.required ? "required" : ""}>${esc(value)}</textarea></div>`;
+            }
+            return `<div class="field"><label for="${fieldId}">${esc(field.label)}</label><input id="${fieldId}" name="${esc(field.name)}" type="${esc(field.type || "text")}" value="${esc(value)}" ${field.min != null ? `min="${esc(field.min)}"` : ""} ${field.step ? `step="${esc(field.step)}"` : ""} ${field.required ? "required" : ""} /></div>`;
+          }).join("");
+          openModal(
+            `Edit ${title.replace(/s$/, "")}`,
+            "Changes are saved to this browser's school demo data.",
+            `<form id="edit-row-form" class="stack-sm">
+              ${formFields}
+              <p id="edit-row-error" class="field-error hidden" role="alert"></p>
+              <div class="row approval-actions">
+                <button type="button" class="btn btn-outline" id="edit-row-cancel">Cancel</button>
+                <button type="submit" class="btn btn-primary">Save changes</button>
+              </div>
+            </form>`,
+            () => {
+              $("edit-row-cancel").onclick = closeModal;
+              $("edit-row-form").onsubmit = (submitEvent) => {
+                submitEvent.preventDefault();
+                if (!submitEvent.currentTarget.reportValidity()) return;
+                const values = Object.fromEntries(new FormData(submitEvent.currentTarget).entries());
+                fields.forEach((field) => {
+                  if (field.type === "boolean") values[field.name] = values[field.name] === "true";
+                  else if (field.type === "number") values[field.name] = Number(values[field.name]);
+                });
+                const updateError = onUpdate ? onUpdate(row, values) : (Object.assign(row, values), null);
+                if (updateError) {
+                  const error = $("edit-row-error");
+                  error.textContent = updateError;
+                  error.classList.remove("hidden");
+                  error.focus();
+                  return;
+                }
+                recordAuditEvent("Record updated", `${title}: ${row[columns[0].key] || row.id}`);
+                closeModal();
+                toast(`${title.replace(/s$/, "")} updated`);
+                renderPage();
+                focusMainHeading();
+              };
+            }
+          );
+        };
+      });
+    }
+
     $("main-content").querySelectorAll("tr[data-row-idx]").forEach((tr) => {
       tr.onclick = (e) => {
         if (e.target.closest("button")) return;
         const r = rows[tr.dataset.rowIdx];
-        if (r) inspectRecord(title, r[columns[0].key] || title, r);
+        if (r) {
+          tr.focus({ preventScroll: true });
+          inspectRecord(title, r[columns[0].key] || title, r);
+        }
+      };
+      tr.onkeydown = (e) => {
+        if ((e.key === "Enter" || e.key === " ") && e.target === tr) {
+          e.preventDefault();
+          const r = rows[tr.dataset.rowIdx];
+          if (r) inspectRecord(title, r[columns[0].key] || title, r);
+        }
       };
     });
 
@@ -962,36 +1435,54 @@
         const formHtml = `
           <form id="modal-crud-form" class="stack-sm">
             ${createFields
-              .map((f) => {
+              .map((f, index) => {
+                const fieldId = `crud-field-${index}`;
                 if (f.type === "select") {
-                  return `<div class="field"><label>${esc(f.label)}</label><select name="${f.name}">${f.options
+                  return `<div class="field"><label for="${fieldId}">${esc(f.label)}</label><select id="${fieldId}" name="${esc(f.name)}" ${f.required ? "required" : ""}>${f.options
                     .map((o) => `<option value="${esc(o)}">${esc(o)}</option>`)
                     .join("")}</select></div>`;
                 }
-                return `<div class="field"><label>${esc(f.label)}</label><input name="${f.name}" type="${f.type || "text"}" placeholder="${esc(f.placeholder || "")}" ${f.required ? "required" : ""} /></div>`;
+                if (f.type === "textarea") {
+                  return `<div class="field"><label for="${fieldId}">${esc(f.label)}</label><textarea id="${fieldId}" name="${esc(f.name)}" placeholder="${esc(f.placeholder || "")}" ${f.required ? "required" : ""}>${esc(f.value || "")}</textarea></div>`;
+                }
+                return `<div class="field"><label for="${fieldId}">${esc(f.label)}</label><input id="${fieldId}" name="${esc(f.name)}" type="${f.type || "text"}" value="${esc(f.value || "")}" placeholder="${esc(f.placeholder || "")}" ${f.min != null ? `min="${esc(f.min)}"` : ""} ${f.max != null ? `max="${esc(f.max)}"` : ""} ${f.step ? `step="${esc(f.step)}"` : ""} ${f.required ? "required" : ""} /></div>`;
               })
               .join("")}
+            <p id="crud-create-error" class="field-error hidden" role="alert"></p>
             <div class="row" style="justify-content:flex-end;margin-top:8px;">
               <button type="button" class="btn btn-outline" id="modal-cancel">Cancel</button>
-              <button type="submit" class="btn btn-primary">Save Record</button>
+              <button type="submit" class="btn btn-primary">${esc(submitLabel || (createLabel === "Request Leave" ? "Submit leave request" : `Create ${createLabel.replace(/^New\s+/i, "")}`))}</button>
             </div>
           </form>
         `;
-        openModal(createLabel, desc, formHtml, () => {
+        const modalDesc = createLabel === "Request Leave"
+          ? "Provide the dates and reason for the school to review."
+          : `Complete the required details to add this entry to ${title.toLowerCase()}.`;
+        openModal(createLabel, modalDesc, formHtml, () => {
           $("modal-cancel").onclick = closeModal;
           $("modal-crud-form").onsubmit = (e) => {
             e.preventDefault();
             const fd = new FormData(e.target);
             const obj = Object.fromEntries(fd.entries());
-            onCreate(obj);
+            const createError = onCreate(obj);
+            if (createError) {
+              const error = $("crud-create-error");
+              error.textContent = createError;
+              error.classList.remove("hidden");
+              error.focus();
+              return;
+            }
             closeModal();
-            toast(`${title} updated`);
+            toast(createLabel === "Request Leave"
+              ? "Leave request submitted for review"
+              : `${createLabel.replace(/^New\s+/i, "")} created`);
             renderPage();
+            focusMainHeading();
           };
         });
       };
     }
-    if (onMount) onMount();
+    if (onMount) onMount($("main-content"));
   }
 
   // Enterprise SVG Charts
@@ -1052,8 +1543,263 @@
       </svg>`;
   }
 
+  function getSectionNames(classRecord) {
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    return Array.from({ length: Math.max(0, Number(classRecord.sections) || 0) }, (_, index) =>
+      `Section ${letters[index] || index + 1}`
+    );
+  }
+
+  function renderTeacherAssignments(db, policy) {
+    const canManage = policy.canManageAcademics;
+    const activeAssignments = db.teacherAssignments.filter((assignment) => assignment.status !== "ended");
+    const activeTeachers = db.staff.filter((staff) =>
+      staff.status === "active" && /teacher/i.test(staff.designation || "")
+    );
+    const currentSession = db.sessions.find((session) => session.isCurrent)?.name || "Unassigned session";
+    const activeClassNames = new Set(db.classes.filter((item) => item.isActive).map((item) => item.name));
+    const rows = db.teacherAssignments.map((assignment) => ({
+      ...assignment,
+      department: db.staff.find((staff) => staff.fullName === assignment.teacher)?.department || "Department not set",
+      academicSession: assignment.academicSession || currentSession,
+      status: assignment.status || "active",
+    }));
+
+    const openEditor = (assignment) => {
+      if (!canManage) return;
+      const editing = Boolean(assignment);
+      const selectedClass = assignment?.class || db.classes.find((item) => item.isActive)?.name || "";
+      const selectedSections = getSectionNames(db.classes.find((item) => item.name === selectedClass) || {});
+      const curriculumSubjects = db.curriculum.filter((item) => item.class === selectedClass).map((item) => item.subject);
+      const classSubjects = db.subjects.filter((subject) =>
+        subject.isActive && (curriculumSubjects.length === 0 || curriculumSubjects.includes(subject.name))
+      );
+      const selectedSubject = classSubjects.some((subject) => subject.name === assignment?.subject)
+        ? assignment.subject
+        : classSubjects[0]?.name || "";
+      const fields = `
+        <form id="teacher-assignment-form" class="stack-sm">
+          <div class="field">
+            <label for="assignment-teacher">Teacher</label>
+            <select id="assignment-teacher" name="teacher" required>
+              <option value="">Select an active teacher</option>
+              ${activeTeachers.map((teacher) => `<option value="${esc(teacher.fullName)}" ${teacher.fullName === assignment?.teacher ? "selected" : ""}>${esc(teacher.fullName)} · ${esc(teacher.department)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label for="assignment-class">Class</label>
+            <select id="assignment-class" name="class" required>
+              ${db.classes.filter((item) => item.isActive).map((item) => `<option value="${esc(item.name)}" ${item.name === selectedClass ? "selected" : ""}>${esc(item.name)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="assignment-section">Section</label>
+              <select id="assignment-section" name="section" required>
+                ${selectedSections.map((section) => `<option value="${esc(section)}" ${section === assignment?.section ? "selected" : ""}>${esc(section)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="field">
+              <label for="assignment-subject">Subject</label>
+              <select id="assignment-subject" name="subject" required>
+                ${classSubjects.map((subject) => `<option value="${esc(subject.name)}" ${subject.name === selectedSubject ? "selected" : ""}>${esc(subject.name)}</option>`).join("")}
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="assignment-session">Academic session</label>
+            <select id="assignment-session" name="academicSession" required>
+              ${db.sessions.map((session) => `<option value="${esc(session.name)}" ${(assignment?.academicSession || currentSession) === session.name ? "selected" : ""}>${esc(session.name)}${session.isCurrent ? " · Current" : ""}</option>`).join("")}
+            </select>
+          </div>
+          <label class="row assignment-primary-option">
+            <input id="assignment-primary" name="isPrimary" type="checkbox" ${assignment?.isPrimary ? "checked" : ""} />
+            <span>Set as class teacher for this section</span>
+          </label>
+          <p class="muted">A section can have one class teacher. Subject assignments may have multiple teachers, but the same subject cannot be assigned twice in the same section and session.</p>
+          <p id="assignment-error" class="field-error hidden" role="alert"></p>
+          <div class="row approval-actions">
+            <button type="button" class="btn btn-outline" id="assignment-cancel">Cancel</button>
+            <button type="submit" class="btn btn-primary">${editing ? "Save assignment" : "Assign teacher"}</button>
+          </div>
+        </form>`;
+
+      openModal(
+        editing ? "Edit teacher assignment" : "Assign teacher to a class",
+        "Connect an active staff member to a class, section, subject and academic session.",
+        fields,
+        () => {
+          const classSelect = $("assignment-class");
+          classSelect.onchange = () => {
+            const classRecord = db.classes.find((item) => item.name === classSelect.value);
+            const sections = getSectionNames(classRecord || {});
+            $("assignment-section").innerHTML = sections.map((section) => `<option value="${esc(section)}">${esc(section)}</option>`).join("");
+            const allowedSubjects = db.curriculum.filter((item) => item.class === classSelect.value).map((item) => item.subject);
+            const subjects = db.subjects.filter((subject) =>
+              subject.isActive && (allowedSubjects.length === 0 || allowedSubjects.includes(subject.name))
+            );
+            $("assignment-subject").innerHTML = subjects.length
+              ? subjects.map((subject) => `<option value="${esc(subject.name)}">${esc(subject.name)}</option>`).join("")
+              : `<option value="">No active subjects are available</option>`;
+          };
+          $("assignment-cancel").onclick = closeModal;
+          $("teacher-assignment-form").onsubmit = (event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            if (!form.reportValidity()) return;
+            const values = Object.fromEntries(new FormData(form).entries());
+            const isPrimary = $("assignment-primary").checked;
+            const target = editing
+              ? db.teacherAssignments.find((item) => item.id === assignment.id)
+              : null;
+            const error = $("assignment-error");
+            const conflict = db.teacherAssignments.find((item) =>
+              item.status !== "ended"
+              && item.id !== target?.id
+              && item.class === values.class
+              && item.section === values.section
+              && item.subject === values.subject
+              && (item.academicSession || currentSession) === values.academicSession
+            );
+            const primaryConflict = isPrimary && db.teacherAssignments.find((item) =>
+              item.status !== "ended"
+              && item.id !== target?.id
+              && item.class === values.class
+              && item.section === values.section
+              && (item.academicSession || currentSession) === values.academicSession
+              && item.isPrimary
+            );
+            if (!activeTeachers.some((teacher) => teacher.fullName === values.teacher)) {
+              error.textContent = "Choose a teacher whose staff record is active.";
+            } else if (!activeClassNames.has(values.class) || !getSectionNames(db.classes.find((item) => item.name === values.class) || {}).includes(values.section)) {
+              error.textContent = "Choose an active class and a section configured for it.";
+            } else if (!db.subjects.some((subject) => subject.isActive && subject.name === values.subject)) {
+              error.textContent = "Choose an active subject.";
+            } else if (conflict) {
+              error.textContent = `${values.subject} is already assigned to ${conflict.teacher} for ${values.class} ${values.section} in ${values.academicSession}.`;
+            } else if (primaryConflict) {
+              error.textContent = `${primaryConflict.teacher} is already the class teacher for ${values.class} ${values.section} in ${values.academicSession}.`;
+            } else {
+              const next = {
+                teacher: values.teacher,
+                class: values.class,
+                section: values.section,
+                subject: values.subject,
+                academicSession: values.academicSession,
+                isPrimary,
+                status: "active",
+              };
+              if (target) Object.assign(target, next);
+              else db.teacherAssignments.push({ id: `ta-${Date.now()}`, ...next });
+              recordAuditEvent(
+                target ? "academics.teacher_assignment.update" : "academics.teacher_assignment.create",
+                `${values.teacher}:${values.class}:${values.section}:${values.subject}`
+              );
+              closeModal();
+              toast(target ? "Teacher assignment updated" : "Teacher assigned to class");
+              renderPage();
+              focusMainHeading();
+              return;
+            }
+            error.classList.remove("hidden");
+            error.focus();
+          };
+        }
+      );
+    };
+
+    renderCrudTable({
+      eyebrow: "Academics & staffing",
+      title: "Teacher & Class Assignments",
+      desc: "Assign active teachers to curriculum subjects and sections for the selected academic session.",
+      rows,
+      columns: [
+        { key: "teacher", label: "Teacher", type: "person", subKey: "department" },
+        { key: "class", label: "Class" },
+        { key: "section", label: "Section" },
+        { key: "subject", label: "Subject" },
+        { key: "academicSession", label: "Session" },
+        { key: "isPrimary", label: "Class Teacher", type: "bool" },
+        { key: "status", label: "Assignment", type: "badge" },
+      ],
+      filterKey: "status",
+      canEditRows: false,
+      kpis: [
+        { label: "Active Assignments", value: activeAssignments.length, icon: "academicSetup" },
+        { label: "Class Teachers", value: activeAssignments.filter((item) => item.isPrimary).length, icon: "students" },
+        { label: "Active Teaching Staff", value: activeTeachers.length, icon: "staff" },
+      ],
+      extraActionsHtml: canManage
+        ? `<button type="button" class="btn btn-primary btn-sm" id="add-teacher-assignment">${svgIcon("plus", 14)} Assign teacher</button>`
+        : "",
+      rowActions: (row) => {
+        if (!canManage) return "";
+        if (row.status === "ended") return `<span class="muted">Assignment ended</span>`;
+        return `<button type="button" class="btn btn-outline btn-xs" data-edit-assignment="${esc(row.id)}">Edit</button>
+          <button type="button" class="btn btn-danger btn-xs" data-end-assignment="${esc(row.id)}">End assignment</button>`;
+      },
+    });
+
+    if (!canManage) return;
+    $("add-teacher-assignment").onclick = () => openEditor(null);
+    $("main-content").querySelectorAll("[data-edit-assignment]").forEach((button) => {
+      button.onclick = (event) => {
+        event.stopPropagation();
+        const assignment = db.teacherAssignments.find((item) => item.id === button.dataset.editAssignment);
+        if (assignment) openEditor(assignment);
+      };
+    });
+    $("main-content").querySelectorAll("[data-end-assignment]").forEach((button) => {
+      button.onclick = (event) => {
+        event.stopPropagation();
+        const assignment = db.teacherAssignments.find((item) => item.id === button.dataset.endAssignment);
+        if (!assignment || assignment.status === "ended") return;
+        openModal(
+          "End teacher assignment",
+          "This removes the assignment from the active timetable setup. The record remains available for school history.",
+          `<div class="approval-review">
+            <div class="approval-summary">
+              <strong class="approval-summary-title">${esc(assignment.teacher)}</strong>
+              <div class="approval-fields">
+                <div><span class="muted">Class &amp; section</span><strong>${esc(assignment.class)} · ${esc(assignment.section)}</strong></div>
+                <div><span class="muted">Subject</span><strong>${esc(assignment.subject)}</strong></div>
+                <div><span class="muted">Academic session</span><strong>${esc(assignment.academicSession || currentSession)}</strong></div>
+              </div>
+            </div>
+            <div class="approval-impact"><strong>School record</strong><p class="muted">Past assignment details remain in the assignment history; an ended record no longer blocks a replacement assignment.</p></div>
+            <div class="row approval-actions">
+              <button type="button" class="btn btn-outline" id="end-assignment-cancel" autofocus>Keep active</button>
+              <button type="button" class="btn btn-danger" id="end-assignment-confirm">End assignment</button>
+            </div>
+          </div>`,
+          () => {
+            $("end-assignment-cancel").onclick = closeModal;
+            $("end-assignment-confirm").onclick = () => {
+              if (assignment.status === "ended") {
+                closeModal();
+                toast("This assignment has already ended.", "error");
+                return;
+              }
+              assignment.status = "ended";
+              assignment.endedAt = formatLocalDate();
+              recordAuditEvent("academics.teacher_assignment.end", `${assignment.teacher}:${assignment.class}:${assignment.section}:${assignment.subject}`);
+              closeModal();
+              toast("Teacher assignment ended");
+              renderPage();
+              focusMainHeading();
+            };
+          }
+        );
+      };
+    });
+  }
+
   function renderPage() {
     const db = window.DB;
+    if (!persistDatabase(db) && !persistenceWarningShown) {
+      persistenceWarningShown = true;
+      toast("Demo data could not be saved in this browser. Export a backup before closing this tab.", "error");
+    }
     const main = $("main-content");
     const policy = getPolicy();
 
@@ -1242,7 +1988,7 @@
         { route: "/dashboard/attendance/take", icon: "attendance", label: "Take Attendance", cls: "btn-outline" },
         { route: "/dashboard/exams/marks", icon: "exams", label: "Mark Entry", cls: "btn-outline" },
         { route: "/dashboard/fees/collect", icon: "fees", label: "Collect Fees", cls: "btn-outline" },
-        { route: "/dashboard/exams/report-cards", icon: "exams", label: "Marksheet Maker", cls: "btn-primary" },
+        { route: "/dashboard/exams/report-cards", icon: "exams", label: "Report Cards", cls: "btn-primary" },
       ].filter((a) => canAccessRoute(currentRole.id, a.route));
 
       const kpiCards = [];
@@ -1321,8 +2067,8 @@
                     ? `<div class="card">
                         <div class="card-header">
                           <div>
-                            <h3 class="card-title">Revenue &amp; Expense Velocity (H2 2026)</h3>
-                            <p class="muted">Monthly fee receipts vs operating vouchers (in ৳ thousands)</p>
+                            <h3 class="card-title">Fee collections &amp; campus expenses</h3>
+                            <p class="muted">Monthly fee receipts and operating vouchers (৳ thousands)</p>
                           </div>
                           <div class="chart-legend">
                             <span><span class="legend-dot" style="background:var(--primary)"></span>Fee Income</span>
@@ -1364,8 +2110,8 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <h3 class="card-title">Action Queue</h3>
-                <p class="muted">Pending approvals scoped to ${esc(currentRole.label)}</p>
+                <h3 class="card-title">Needs your review</h3>
+                <p class="muted">Student leave and fee requests waiting for your decision.</p>
               </div>
               <span class="badge badge-amber">${pendingLeaves.length + pendingWaivers.length} pending</span>
             </div>
@@ -1450,26 +2196,10 @@
         b.onclick = () => navigate(b.dataset.nav);
       });
       main.querySelectorAll("[data-dash-leave-app]").forEach((b) => {
-        b.onclick = () => {
-          const item = db.leaves.find((l) => l.id === b.dataset.dashLeaveApp);
-          if (item) {
-            item.status = "approved";
-            toast(`Leave approved for ${item.student}`);
-            renderSidebar();
-            renderPage();
-          }
-        };
+        b.onclick = () => confirmRequestDecision("leave", b.dataset.dashLeaveApp);
       });
       main.querySelectorAll("[data-dash-fee-app]").forEach((b) => {
-        b.onclick = () => {
-          const item = db.approvals.find((a) => a.id === b.dataset.dashFeeApp);
-          if (item) {
-            item.status = "approved";
-            toast(`Fee waiver approved for ${item.student}`);
-            renderSidebar();
-            renderPage();
-          }
-        };
+        b.onclick = () => confirmRequestDecision("fee", b.dataset.dashFeeApp);
       });
       return;
     }
@@ -1489,14 +2219,40 @@
           { key: "isCurrent", label: "Current", type: "bool" },
           { key: "isActive", label: "Active", type: "bool" },
         ],
-        createLabel: "New Session",
+        createLabel: canManageRoute(currentRole.id, currentRoute) ? "New Session" : null,
         createFields: [
           { name: "name", label: "Session Name", placeholder: "2027-2028", required: true },
           { name: "code", label: "Code", placeholder: "AY27" },
           { name: "startDate", label: "Start Date", type: "date", required: true },
           { name: "endDate", label: "End Date", type: "date", required: true },
         ],
-        onCreate: (o) => db.sessions.unshift({ id: "ay-" + Date.now(), ...o, isCurrent: false, isActive: true }),
+        onCreate: (values) => {
+          if (values.name.trim() === "" || values.startDate >= values.endDate) return "Enter a session name and a valid start/end date range.";
+          if (db.sessions.some((session) => session.name.toLowerCase() === values.name.trim().toLowerCase() || session.code.toLowerCase() === values.code.trim().toLowerCase())) {
+            return "A session with this name or code already exists.";
+          }
+          db.sessions.unshift({ id: `ay-${Date.now()}`, ...values, name: values.name.trim(), code: values.code.trim(), isCurrent: false, isActive: true });
+        },
+        canEditRows: canManageRoute(currentRole.id, currentRoute),
+        editFields: [
+          { name: "name", label: "Session Name", required: true },
+          { name: "code", label: "Code", required: true },
+          { name: "startDate", label: "Start Date", type: "date", required: true },
+          { name: "endDate", label: "End Date", type: "date", required: true },
+          { name: "isCurrent", label: "Current Session", type: "boolean", required: true },
+          { name: "isActive", label: "Active", type: "boolean", required: true },
+        ],
+        onUpdate: (record, values) => {
+          if (values.startDate >= values.endDate) return "The session end date must be after its start date.";
+          if (db.sessions.some((session) => session.id !== record.id && (session.name.toLowerCase() === values.name.trim().toLowerCase() || session.code.toLowerCase() === values.code.trim().toLowerCase()))) {
+            return "A session with this name or code already exists.";
+          }
+          if (values.isCurrent && !values.isActive) return "An inactive session cannot be the current session.";
+          if (record.isCurrent && !values.isCurrent) return "Make another active session current before clearing the current session.";
+          if (values.isCurrent) db.sessions.forEach((session) => { session.isCurrent = false; });
+          Object.assign(record, values, { name: values.name.trim(), code: values.code.trim() });
+          return null;
+        },
       });
     }
 
@@ -1520,13 +2276,37 @@
           { key: "students", label: "Students" },
           { key: "isActive", label: "Active", type: "bool" },
         ],
-        createLabel: "New Class",
+        createLabel: canManageRoute(currentRole.id, currentRoute) ? "New Class" : null,
         createFields: [
           { name: "name", label: "Class Name", placeholder: "Class 11", required: true },
           { name: "code", label: "Code", placeholder: "C11" },
-          { name: "level", label: "Level", type: "number", placeholder: "11" },
+          { name: "level", label: "Grade Level", type: "number", min: 1, step: 1, placeholder: "11", required: true },
+          { name: "sections", label: "Number of Sections", type: "number", min: 1, max: 26, step: 1, placeholder: "2", required: true },
         ],
-        onCreate: (o) => db.classes.push({ id: "c-" + Date.now(), ...o, sections: 2, students: 0, isActive: true }),
+        onCreate: (values) => {
+          const level = Number(values.level);
+          const sections = Number(values.sections);
+          if (!Number.isInteger(level) || !Number.isInteger(sections) || sections < 1 || sections > 26) return "Grade level must be a whole number and sections must be between 1 and 26.";
+          if (db.classes.some((item) => item.name.toLowerCase() === values.name.trim().toLowerCase() || item.code.toLowerCase() === values.code.trim().toLowerCase())) {
+            return "A class with this name or code already exists.";
+          }
+          db.classes.push({ id: `c-${Date.now()}`, name: values.name.trim(), code: values.code.trim(), level, sections, students: 0, isActive: true });
+        },
+        editFields: [
+          { name: "name", label: "Class Name", required: true },
+          { name: "code", label: "Code", required: true },
+          { name: "level", label: "Grade Level", type: "number", min: 1, step: 1, required: true },
+          { name: "sections", label: "Number of Sections", type: "number", min: 1, max: 26, step: 1, required: true },
+          { name: "isActive", label: "Active", type: "boolean", required: true },
+        ],
+        onUpdate: (record, values) => {
+          const level = Number(values.level);
+          const sections = Number(values.sections);
+          if (!Number.isInteger(level) || !Number.isInteger(sections) || sections < 1 || sections > 26) return "Grade level must be a whole number and sections must be between 1 and 26.";
+          if (db.classes.some((item) => item.id !== record.id && (item.name.toLowerCase() === values.name.trim().toLowerCase() || item.code.toLowerCase() === values.code.trim().toLowerCase()))) return "A class with this name or code already exists.";
+          Object.assign(record, values, { name: values.name.trim(), code: values.code.trim(), level, sections });
+          return null;
+        },
       });
     }
 
@@ -1550,7 +2330,24 @@
           { name: "type", label: "Type", type: "select", options: ["core", "elective", "optional"] },
           { name: "credit", label: "Credits", type: "number", placeholder: "4" },
         ],
-        onCreate: (o) => db.subjects.push({ id: "sub-" + Date.now(), ...o, isActive: true }),
+        onCreate: (values) => {
+          if (db.subjects.some((subject) => subject.name.toLowerCase() === values.name.trim().toLowerCase() || subject.code.toLowerCase() === values.code.trim().toLowerCase())) {
+            return "A subject with this name or code already exists.";
+          }
+          db.subjects.push({ id: `sub-${Date.now()}`, ...values, name: values.name.trim(), code: values.code.trim(), credit: Number(values.credit) || 0, isActive: true });
+        },
+        editFields: [
+          { name: "name", label: "Subject Name", required: true },
+          { name: "code", label: "Code", required: true },
+          { name: "type", label: "Category", type: "select", options: ["core", "elective", "optional"], required: true },
+          { name: "credit", label: "Credits", type: "number", min: 0, step: 0.5, required: true },
+          { name: "isActive", label: "Active", type: "boolean", required: true },
+        ],
+        onUpdate: (record, values) => {
+          if (db.subjects.some((subject) => subject.id !== record.id && (subject.name.toLowerCase() === values.name.trim().toLowerCase() || subject.code.toLowerCase() === values.code.trim().toLowerCase()))) return "A subject with this name or code already exists.";
+          Object.assign(record, values, { name: values.name.trim(), code: values.code.trim(), credit: Number(values.credit) });
+          return null;
+        },
       });
     }
 
@@ -1567,23 +2364,35 @@
           { key: "subjectType", label: "Type", type: "badge" },
           { key: "group", label: "Stream / Group" },
         ],
+        createLabel: canManageRoute(currentRole.id, currentRoute) ? "Map Subject" : null,
+        createFields: [
+          { name: "class", label: "Class", type: "select", options: db.classes.filter((item) => item.isActive).map((item) => item.name), required: true },
+          { name: "subject", label: "Subject", type: "select", options: db.subjects.filter((item) => item.isActive).map((item) => item.name), required: true },
+          { name: "subjectType", label: "Requirement", type: "select", options: ["compulsory", "elective", "optional"], required: true },
+          { name: "group", label: "Stream / Group", placeholder: "All" },
+        ],
+        onCreate: (values) => {
+          const group = values.group.trim() || "All";
+          if (db.curriculum.some((item) => item.class === values.class && item.subject === values.subject && item.group === group)) {
+            return `${values.subject} is already mapped to ${values.class} for ${group}.`;
+          }
+          const subject = db.subjects.find((item) => item.name === values.subject);
+          db.curriculum.push({ id: `cur-${Date.now()}`, class: values.class, subject: values.subject, code: subject?.code || "", subjectType: values.subjectType, group });
+        },
+        onUpdate: (record, values) => {
+          const group = values.group.trim() || "All";
+          if (db.curriculum.some((item) => item.id !== record.id && item.class === values.class && item.subject === values.subject && item.group === group)) {
+            return `${values.subject} is already mapped to ${values.class} for ${group}.`;
+          }
+          const subject = db.subjects.find((item) => item.name === values.subject);
+          Object.assign(record, values, { group, code: subject?.code || record.code });
+          return null;
+        },
       });
     }
 
     if (currentRoute === "/dashboard/academics/teachers") {
-      return renderCrudTable({
-        eyebrow: "Academics",
-        title: "Teacher Assignments",
-        desc: "Primary class teachers and subject-level faculty allocations.",
-        rows: db.teacherAssignments,
-        columns: [
-          { key: "teacher", label: "Faculty Member", type: "person", subKey: "subject" },
-          { key: "class", label: "Class" },
-          { key: "section", label: "Section" },
-          { key: "subject", label: "Subject" },
-          { key: "isPrimary", label: "Class Teacher", type: "bool" },
-        ],
-      });
+      return renderTeacherAssignments(db, policy);
     }
 
     if (currentRoute === "/dashboard/academics/shifts-rooms") {
@@ -1705,21 +2514,28 @@
 
     // ATTENDANCE
     if (currentRoute === "/dashboard/attendance/take") {
+      db.attendanceByDate ||= {};
+      const dateRoster = db.attendanceByDate[selectedAttDate] ||= (
+        selectedAttDate === "2026-12-17" ? { ...db.attendanceRoster } : {}
+      );
       const visibleStudents = selectedAttClass === "All Sections"
-        ? db.students
-        : db.students.filter((st) => `${st.class} — ${st.section}` === selectedAttClass);
+        ? db.students.filter((st) => st.status === "active")
+        : db.students.filter((st) => st.status === "active" && `${st.class} — ${st.section}` === selectedAttClass);
       const counts = { present: 0, absent: 0, late: 0 };
       visibleStudents.forEach((st) => {
-        const cur = db.attendanceRoster[st.id] || "present";
+        const cur = dateRoster[st.id] || "present";
         counts[cur] = (counts[cur] || 0) + 1;
       });
+      const sections = [...new Set(db.students
+        .filter((st) => st.status === "active")
+        .map((st) => `${st.class} — ${st.section}`))].sort();
       const pctRate = visibleStudents.length ? Math.round(((counts.present + counts.late) / visibleStudents.length) * 100) : 0;
       main.innerHTML = `
         <div class="page-header between">
           <div>
             <div class="page-eyebrow">Daily Register</div>
             <h1>Take Attendance</h1>
-            <p class="muted">${esc(selectedAttClass)} &bull; Thursday, 2026-12-17</p>
+            <p class="muted">${esc(selectedAttClass)} &bull; ${esc(selectedAttDate)}</p>
           </div>
           <div class="row">
             <button class="btn btn-outline btn-sm" id="att-all-present">${svgIcon("check", 14)} Mark All Present</button>
@@ -1738,11 +2554,10 @@
           <div class="table-toolbar">
             <div class="row">
               <select id="att-class-sel" class="select-sm" aria-label="Filter class and section">
-                <option value="Class 10 — Section A" ${selectedAttClass === "Class 10 — Section A" ? "selected" : ""}>Class 10 — Section A</option>
-                <option value="Class 9 — Section B" ${selectedAttClass === "Class 9 — Section B" ? "selected" : ""}>Class 9 — Section B</option>
+                ${sections.map((section) => `<option value="${esc(section)}" ${selectedAttClass === section ? "selected" : ""}>${esc(section)}</option>`).join("")}
                 <option value="All Sections" ${selectedAttClass === "All Sections" ? "selected" : ""}>All Sections</option>
               </select>
-              <input type="date" value="2026-12-17" class="select-sm" aria-label="Attendance date" />
+              <input type="date" id="att-date-sel" value="${esc(selectedAttDate)}" class="select-sm" aria-label="Attendance date" />
             </div>
             <span class="muted">Presence rate: <strong>${pctRate}%</strong></span>
           </div>
@@ -1752,7 +2567,7 @@
               <tbody>
                 ${visibleStudents
                   .map((st) => {
-                    const cur = db.attendanceRoster[st.id] || "present";
+                    const cur = dateRoster[st.id] || "present";
                     return `<tr>
                       <td class="mono">#${st.roll}</td>
                       <td><span class="code-pill">${esc(st.admissionNumber)}</span></td>
@@ -1785,44 +2600,83 @@
         </div>`;
 
       $("att-class-sel").onchange = (e) => { selectedAttClass = e.target.value; renderPage(); };
+      $("att-date-sel").onchange = (e) => {
+        if (!e.target.value) {
+          toast("Select an attendance date before marking the register.", "error");
+          e.target.value = selectedAttDate;
+          return;
+        }
+        selectedAttDate = e.target.value;
+        renderPage();
+      };
       main.querySelectorAll("[data-st]").forEach((btn) => {
         btn.onclick = () => {
-          db.attendanceRoster[btn.dataset.st] = btn.dataset.val;
+          dateRoster[btn.dataset.st] = btn.dataset.val;
           renderPage();
         };
       });
       $("att-all-present").onclick = () => {
-        visibleStudents.forEach((s) => { db.attendanceRoster[s.id] = "present"; });
+        visibleStudents.forEach((s) => { dateRoster[s.id] = "present"; });
         toast(`All ${visibleStudents.length} students marked present`);
         renderPage();
       };
       $("save-att-btn").onclick = () => {
-        const reg = db.registers[0];
-        if (reg) {
-          reg.present = counts.present + counts.late;
-          reg.absent = counts.absent;
-          reg.status = "submitted";
-          reg.submittedAt = "2026-12-17 14:25";
+        if (!visibleStudents.length) {
+          toast("No active students are enrolled in this selection.", "error");
+          return;
         }
-        toast(`Attendance register submitted for ${selectedAttClass}`);
+        const sectionsToSubmit = new Map();
+        visibleStudents.forEach((student) => {
+          const key = `${student.class} — ${student.section}`;
+          if (!sectionsToSubmit.has(key)) sectionsToSubmit.set(key, []);
+          sectionsToSubmit.get(key).push(student);
+        });
+        sectionsToSubmit.forEach((students, sectionLabel) => {
+          const [className, sectionName] = sectionLabel.split(" — ");
+          let reg = db.registers.find((item) =>
+            item.className === className && item.sectionName === sectionName &&
+            (item.date === selectedAttDate || (!item.date && selectedAttDate === "2026-12-17"))
+          );
+          if (!reg) {
+            reg = { className, sectionName, date: selectedAttDate, status: "pending", present: 0, absent: 0, submittedAt: null };
+            db.registers.push(reg);
+          }
+          const sectionCounts = { present: 0, absent: 0, late: 0 };
+          students.forEach((student) => {
+            const status = dateRoster[student.id] || "present";
+            sectionCounts[status] = (sectionCounts[status] || 0) + 1;
+          });
+          reg.date = selectedAttDate;
+          reg.present = sectionCounts.present + sectionCounts.late;
+          reg.absent = sectionCounts.absent;
+          reg.status = "submitted";
+          reg.submittedAt = new Date().toISOString();
+        });
+        recordAuditEvent("Attendance register submitted", `${selectedAttClass} · ${selectedAttDate}`);
+        toast(`Attendance register submitted for ${selectedAttClass} on ${selectedAttDate}`);
+        renderPage();
       };
       return;
     }
 
     if (currentRoute === "/dashboard/attendance/registers") {
+      const sectionKeys = new Set(db.registers.map((register) => `${register.className}|${register.sectionName}`));
+      const selectedDateRegisters = db.registers.filter((register) => (register.date || "2026-12-17") === selectedAttDate);
+      const submittedOnDate = selectedDateRegisters.filter((register) => register.status === "submitted").length;
       return renderCrudTable({
         eyebrow: "Attendance",
         title: "Attendance Registers",
-        desc: "Daily section submission overview and absentee counts.",
+        desc: `Register history and absentee counts. Current date: ${selectedAttDate}.`,
         kpis: [
-          { label: "Total Sections", value: db.registers.length, icon: "attendance" },
-          { label: "Submitted Today", value: db.registers.filter((r) => r.status === "submitted").length, icon: "check", tone: "up", delta: "On schedule" },
-          { label: "Pending Submission", value: db.registers.filter((r) => r.status === "pending").length, icon: "clock", tone: "warn", delta: "Reminder queued" },
+          { label: "Total Sections", value: sectionKeys.size, icon: "attendance" },
+          { label: "Submitted on Selected Date", value: submittedOnDate, icon: "check", tone: "up", delta: selectedAttDate },
+          { label: "Pending Submission", value: Math.max(0, sectionKeys.size - submittedOnDate), icon: "clock", tone: "warn", delta: selectedAttDate },
         ],
         rows: db.registers,
         columns: [
           { key: "className", label: "Class", bold: true },
           { key: "sectionName", label: "Section" },
+          { key: "date", label: "Date", type: "mono" },
           { key: "status", label: "Status", type: "badge" },
           { key: "present", label: "Present" },
           { key: "absent", label: "Absent" },
@@ -1858,28 +2712,16 @@
           ? (o) => db.leaves.unshift({ id: "lv-" + Date.now(), student: selfStu.fullName, ...o, status: "pending" })
           : null,
         rowActions: policy.canApproveLeaves
-          ? (r, idx) =>
+          ? (r) =>
               r.status === "pending"
-                ? `<button class="btn btn-success btn-xs" data-approve="${idx}">Approve</button> <button class="btn btn-danger btn-xs" data-reject="${idx}">Reject</button>`
+                ? `<button type="button" class="btn btn-success btn-xs" data-request-kind="leave" data-request-id="${esc(r.id)}" data-request-decision="approved">Approve</button> <button type="button" class="btn btn-danger btn-xs" data-request-kind="leave" data-request-id="${esc(r.id)}" data-request-decision="rejected">Decline</button>`
                 : `<span class="muted">Processed</span>`
           : null,
       });
-      main.querySelectorAll("[data-approve]").forEach((b) => {
+      main.querySelectorAll("[data-request-kind]").forEach((b) => {
         b.onclick = (e) => {
           e.stopPropagation();
-          db.leaves[b.dataset.approve].status = "approved";
-          toast("Leave approved");
-          renderSidebar();
-          renderPage();
-        };
-      });
-      main.querySelectorAll("[data-reject]").forEach((b) => {
-        b.onclick = (e) => {
-          e.stopPropagation();
-          db.leaves[b.dataset.reject].status = "rejected";
-          toast("Leave rejected", "error");
-          renderSidebar();
-          renderPage();
+          confirmRequestDecision(b.dataset.requestKind, b.dataset.requestId, b.dataset.requestDecision);
         };
       });
       return;
@@ -1934,6 +2776,8 @@
     }
 
     if (currentRoute === "/dashboard/exams/marks") {
+      const selectedExam = db.exams.find((exam) => exam.id === selectedExamMarkId) || db.exams[0];
+      selectedExamMarkId = selectedExam.id;
       const totals = db.markSheetGrid.map((r) => Number(r.written) + Number(r.mcq));
       const avg = (totals.reduce((a, b) => a + b, 0) / totals.length).toFixed(1);
       const maxScore = Math.max(...totals);
@@ -1945,11 +2789,11 @@
           <div>
             <div class="page-eyebrow">Examinations &bull; Evaluation</div>
             <h1>Mark Entry Workspace</h1>
-            <p class="muted">Inline evaluation grid with live GPA computation and approval workflow.</p>
+            <p class="muted">${db.markSheetStatus === "approved" ? "This submitted mark sheet is approved and locked for tabulation." : "Enter written and MCQ marks; totals, grades and class summaries update as you work."}</p>
           </div>
           <div class="row">
-            <button class="btn btn-outline btn-sm" id="ms-save">Save &amp; Submit</button>
-            <button class="btn btn-primary btn-sm" id="ms-approve">${svgIcon("check", 14)} Approve Sheet</button>
+            <button class="btn btn-outline btn-sm" id="ms-save" ${db.markSheetStatus === "approved" ? "disabled" : ""}>Save &amp; Submit</button>
+            <button class="btn btn-primary btn-sm" id="ms-approve" ${db.markSheetStatus === "approved" ? "disabled" : ""}>${svgIcon("check", 14)} Approve Sheet</button>
           </div>
         </div>
 
@@ -1996,8 +2840,8 @@
                           <strong>${esc(row.name)}</strong>
                         </div>
                       </td>
-                      <td><input type="number" min="0" max="75" value="${row.written}" data-idx="${idx}" data-col="written" style="width:84px" /></td>
-                      <td><input type="number" min="0" max="25" value="${row.mcq}" data-idx="${idx}" data-col="mcq" style="width:84px" /></td>
+                      <td><input type="number" min="0" max="75" value="${row.written}" data-idx="${idx}" data-col="written" aria-label="Written marks for ${esc(row.name)}" style="width:84px" ${db.markSheetStatus === "approved" ? "disabled" : ""} /></td>
+                      <td><input type="number" min="0" max="25" value="${row.mcq}" data-idx="${idx}" data-col="mcq" aria-label="MCQ marks for ${esc(row.name)}" style="width:84px" ${db.markSheetStatus === "approved" ? "disabled" : ""} /></td>
                       <td class="mono" id="ms-tot-${idx}" style="font-weight:700;">${tot}</td>
                       <td style="min-width:130px;">
                         <div class="progress-track"><div id="ms-bar-${idx}" class="progress-fill ${tot >= 80 ? "green" : ""}" style="width:${Math.min(100, tot)}%"></div></div>
@@ -2021,6 +2865,7 @@
           const max = col === "written" ? 75 : 25;
           const val = Math.max(0, Math.min(max, Number(inp.value) || 0));
           db.markSheetGrid[idx][col] = val;
+          persistDatabase(db);
           const row = db.markSheetGrid[idx];
           const tot = Number(row.written) + Number(row.mcq);
           const g = computeGrade(tot);
@@ -2037,14 +2882,60 @@
         };
       });
       $("ms-save").onclick = () => {
+        if (db.markSheetStatus === "approved") {
+          toast("Approved mark sheets are locked for tabulation.", "error");
+          return;
+        }
         db.markSheetStatus = "submitted";
         toast("Mark sheet submitted for approval");
         renderPage();
       };
       $("ms-approve").onclick = () => {
-        db.markSheetStatus = "approved";
-        toast("Mark sheet approved and queued for tabulation");
-        renderPage();
+        if (db.markSheetStatus !== "submitted") {
+          toast("Submit the mark sheet before requesting approval.", "error");
+          return;
+        }
+        openModal(
+          "Approve exam mark sheet",
+          "Verify the exam, subject and class summary before locking marks for tabulation.",
+          `<div class="approval-review">
+            <div class="approval-summary">
+              <strong class="approval-summary-title">Submission summary</strong>
+              <div class="approval-fields">
+                <div><span class="muted">Examination</span><strong>${esc(selectedExam.name)}</strong></div>
+                <div><span class="muted">Subject</span><strong>${esc(selectedSubjectMark)}</strong></div>
+                <div><span class="muted">Class &amp; section</span><strong>Class 10 &bull; Section A</strong></div>
+                <div><span class="muted">Candidates</span><strong>${db.markSheetGrid.length}</strong></div>
+                <div><span class="muted">Class average</span><strong>${avg}%</strong></div>
+                <div><span class="muted">Pass rate</span><strong>${passRate}%</strong></div>
+              </div>
+            </div>
+            <div class="approval-impact">
+              <strong>After approval</strong>
+              <p class="muted">Marks become read-only and the sheet is queued for result tabulation.</p>
+            </div>
+            <div class="row approval-actions">
+              <button type="button" class="btn btn-outline" id="mark-approval-cancel" autofocus>Keep in review</button>
+              <button type="button" class="btn btn-primary" id="mark-approval-confirm">Approve and lock marks</button>
+            </div>
+          </div>`,
+          () => {
+            $("mark-approval-cancel").onclick = closeModal;
+            $("mark-approval-confirm").onclick = () => {
+              if (db.markSheetStatus !== "submitted") {
+                closeModal();
+                toast("This mark sheet has already changed status.", "error");
+                return;
+              }
+              db.markSheetStatus = "approved";
+              recordAuditEvent("exams.marks.approve", `${selectedExam.name}:${selectedSubjectMark}:Class 10 Section A`);
+              closeModal();
+              toast("Mark sheet approved and queued for tabulation");
+              renderPage();
+              focusMainHeading();
+            };
+          }
+        );
       };
       return;
     }
@@ -2141,7 +3032,7 @@
               </div>
             </div>
 
-            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:20px;padding:12px 14px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:6px;font-size:12.5px;">
+            <div class="transcript-meta-grid">
               <div><span style="color:#64748b;">Student Name:</span><br/><strong>${esc(res.name)}</strong></div>
               <div><span style="color:#64748b;">Admission #:</span><br/><strong class="mono">${esc(res.adm)}</strong></div>
               <div><span style="color:#64748b;">Class &amp; Section:</span><br/><strong>${esc(res.class)}</strong></div>
@@ -2150,41 +3041,43 @@
               <div><span style="color:#64748b;">Result Status:</span><br/><strong style="color:#15803d;">PASSED (${esc(res.gpa)} / ${esc(res.grade)})</strong></div>
             </div>
 
-            <table style="width:100%;border-collapse:collapse;margin-bottom:20px;">
-              <thead>
-                <tr>
-                  <th style="border:1px solid #cbd5e1;padding:8px 10px;">Subject</th>
-                  <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">Written</th>
-                  <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">MCQ</th>
-                  <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">Obtained</th>
-                  <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">Max</th>
-                  <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:center;">Grade</th>
-                  <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">GPA</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${res.subjects
-                  .map(
-                    (s) => `<tr>
-                      <td style="border:1px solid #cbd5e1;padding:8px 10px;"><strong>${esc(s.name)}</strong></td>
-                      <td class="mono" style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">${s.written}</td>
-                      <td class="mono" style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">${s.mcq}</td>
-                      <td class="mono" style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;"><strong>${s.total}</strong></td>
-                      <td class="mono" style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">${s.max}</td>
-                      <td style="border:1px solid #cbd5e1;padding:8px 10px;text-align:center;font-weight:600;">${esc(s.grade)}</td>
-                      <td class="mono" style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">${esc(s.gpa)}</td>
-                    </tr>`
-                  )
-                  .join("")}
-                <tr style="background:#f1f5f9;font-weight:700;">
-                  <td colspan="3" style="border:1px solid #cbd5e1;padding:9px 10px;">Grand Total</td>
-                  <td class="mono" style="border:1px solid #cbd5e1;padding:9px 10px;text-align:right;">${res.total}</td>
-                  <td class="mono" style="border:1px solid #cbd5e1;padding:9px 10px;text-align:right;">${res.outOf}</td>
-                  <td style="border:1px solid #cbd5e1;padding:9px 10px;text-align:center;">${esc(res.grade)}</td>
-                  <td class="mono" style="border:1px solid #cbd5e1;padding:9px 10px;text-align:right;">${esc(res.gpa)}</td>
-                </tr>
-              </tbody>
-            </table>
+            <div class="table-wrap" style="margin-bottom:20px;border:1px solid #cbd5e1;border-radius:6px;">
+              <table style="width:100%;border-collapse:collapse;">
+                <thead>
+                  <tr>
+                    <th style="border:1px solid #cbd5e1;padding:8px 10px;">Subject</th>
+                    <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">Written</th>
+                    <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">MCQ</th>
+                    <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">Obtained</th>
+                    <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">Max</th>
+                    <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:center;">Grade</th>
+                    <th style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">GPA</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${res.subjects
+                    .map(
+                      (s) => `<tr>
+                        <td style="border:1px solid #cbd5e1;padding:8px 10px;"><strong>${esc(s.name)}</strong></td>
+                        <td class="mono" style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">${s.written}</td>
+                        <td class="mono" style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">${s.mcq}</td>
+                        <td class="mono" style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;"><strong>${s.total}</strong></td>
+                        <td class="mono" style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">${s.max}</td>
+                        <td style="border:1px solid #cbd5e1;padding:8px 10px;text-align:center;font-weight:600;">${esc(s.grade)}</td>
+                        <td class="mono" style="border:1px solid #cbd5e1;padding:8px 10px;text-align:right;">${esc(s.gpa)}</td>
+                      </tr>`
+                    )
+                    .join("")}
+                  <tr style="background:#f1f5f9;font-weight:700;">
+                    <td colspan="3" style="border:1px solid #cbd5e1;padding:9px 10px;">Grand Total</td>
+                    <td class="mono" style="border:1px solid #cbd5e1;padding:9px 10px;text-align:right;">${res.total}</td>
+                    <td class="mono" style="border:1px solid #cbd5e1;padding:9px 10px;text-align:right;">${res.outOf}</td>
+                    <td style="border:1px solid #cbd5e1;padding:9px 10px;text-align:center;">${esc(res.grade)}</td>
+                    <td class="mono" style="border:1px solid #cbd5e1;padding:9px 10px;text-align:right;">${esc(res.gpa)}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
 
             <div style="margin-bottom:24px;padding:10px 14px;border-left:3px solid #ea580c;background:#fff7ed;font-size:13px;">
               <strong>Class Teacher Remarks:</strong> <span id="rc-live-remarks">${esc(res.remarks)}</span>
@@ -2198,10 +3091,10 @@
                 : `<div style="height:24px;"></div>`
             }
 
-            <div class="between" style="padding-top:24px;font-size:12px;color:#475569;">
-              <div style="border-top:1px solid #64748b;padding-top:5px;width:155px;text-align:center;">Class Teacher</div>
-              <div style="border-top:1px solid #64748b;padding-top:5px;width:155px;text-align:center;">Controller of Exams</div>
-              <div style="border-top:1px solid #64748b;padding-top:5px;width:155px;text-align:center;">Principal</div>
+            <div class="signature-row">
+              <div class="signature-line">Class Teacher</div>
+              <div class="signature-line">Controller of Exams</div>
+              <div class="signature-line">Principal</div>
             </div>
           </div>
         </div>`;
@@ -2220,18 +3113,158 @@
     }
 
     if (currentRoute === "/dashboard/exams/grading") {
-      return renderCrudTable({
+      const gradingRows = db.grading.map((scale) => ({
+        ...scale,
+        bandSummary: (scale.bands || []).map((band) => `${band.grade} ${band.minScore}+ (${band.gpa})`).join(" · "),
+      }));
+      renderCrudTable({
         eyebrow: "Examinations",
         title: "Grading Systems",
-        desc: "Institutional GPA scales and grade boundary policies.",
-        rows: db.grading,
+        desc: "Set grade bands and choose the active institutional scale used by mark entry.",
+        rows: gradingRows,
         columns: [
           { key: "name", label: "Scale Name", bold: true },
           { key: "maxGpa", label: "Max GPA", type: "mono" },
+          { key: "bandSummary", label: "Grade boundaries" },
           { key: "isDefault", label: "Default", type: "bool" },
           { key: "isActive", label: "Active", type: "bool" },
         ],
+        createLabel: canManageRoute(currentRole.id, currentRoute) ? "New Grading Scale" : null,
+        createFields: [
+          { name: "name", label: "Scale Name", required: true },
+          { name: "maxGpa", label: "Maximum GPA", type: "number", min: 0.1, step: "0.1", required: true },
+        ],
+        onCreate: (values) => {
+          const maxGpa = Number(values.maxGpa);
+          if (!Number.isFinite(maxGpa) || maxGpa <= 0) return "Maximum GPA must be greater than zero.";
+          if (db.grading.some((scale) => scale.name.trim().toLowerCase() === values.name.trim().toLowerCase())) {
+            return "A grading scale with this name already exists.";
+          }
+          const sourceBands = db.grading.find((scale) => scale.isDefault)?.bands || [];
+          const sourceMax = Number(db.grading.find((scale) => scale.isDefault)?.maxGpa || 5);
+          db.grading.push({
+            id: `gr-${Date.now()}`,
+            name: values.name.trim(),
+            maxGpa: maxGpa.toFixed(2),
+            isDefault: false,
+            isActive: true,
+            bands: sourceBands.map((band) => ({ ...band, gpa: Math.min(maxGpa, Number((Number(band.gpa) / sourceMax * maxGpa).toFixed(2))) })),
+          });
+        },
+        canEditRows: canManageRoute(currentRole.id, currentRoute),
+        editFields: [
+          { name: "name", label: "Scale Name", required: true },
+          { name: "maxGpa", label: "Maximum GPA", type: "number", min: 0.1, step: "0.1", required: true },
+          { name: "isActive", label: "Active", type: "boolean", required: true },
+        ],
+        onUpdate: (displayRow, values) => {
+          const scale = db.grading.find((item) => item.id === displayRow.id);
+          if (!scale) return "This grading scale no longer exists.";
+          if (db.grading.some((item) => item.id !== scale.id && item.name.trim().toLowerCase() === values.name.trim().toLowerCase())) {
+            return "A grading scale with this name already exists.";
+          }
+          const maxGpa = Number(values.maxGpa);
+          if (!Number.isFinite(maxGpa) || maxGpa <= 0) return "Maximum GPA must be greater than zero.";
+          if (scale.isDefault && !values.isActive) return "Choose another active default scale before deactivating this one.";
+          if ((scale.bands || []).some((band) => Number(band.gpa) > maxGpa)) return "Maximum GPA cannot be lower than a grade band's GPA value.";
+          Object.assign(scale, values, { name: values.name.trim(), maxGpa: maxGpa.toFixed(2) });
+          return null;
+        },
+        rowActions: (scale) => `<button type="button" class="btn btn-outline btn-xs" data-edit-bands="${esc(scale.id)}">Edit boundaries</button>${scale.isDefault ? `<span class="muted">Default scale</span>` : `<button type="button" class="btn btn-outline btn-xs" data-default-scale="${esc(scale.id)}">Make default</button>`}`,
+        onMount: () => {
+          main.querySelectorAll("[data-edit-bands]").forEach((button) => {
+            button.onclick = (event) => {
+              event.stopPropagation();
+              const scale = db.grading.find((item) => item.id === button.dataset.editBands);
+              if (!scale) return;
+              const bands = scale.bands || [];
+              openModal(
+                `Grade boundaries · ${scale.name}`,
+                "Each score threshold must be unique; GPA values must be within this scale's maximum.",
+                `<form id="grade-bands-form" class="stack-sm">
+                  <div class="table-wrap"><table><thead><tr><th>Grade</th><th>Minimum score</th><th>GPA</th></tr></thead><tbody>
+                    ${bands.map((band, index) => `<tr>
+                      <td><input name="grade-${index}" value="${esc(band.grade)}" aria-label="Grade label ${index + 1}" required /></td>
+                      <td><input name="score-${index}" type="number" min="0" max="100" step="1" value="${esc(band.minScore)}" aria-label="Minimum score for ${esc(band.grade)}" required /></td>
+                      <td><input name="gpa-${index}" type="number" min="0" max="${esc(scale.maxGpa)}" step="0.01" value="${esc(band.gpa)}" aria-label="GPA for ${esc(band.grade)}" required /></td>
+                    </tr>`).join("")}
+                  </tbody></table></div>
+                  <p id="grade-bands-error" class="field-error hidden" role="alert"></p>
+                  <div class="row approval-actions">
+                    <button type="button" class="btn btn-outline" id="grade-bands-cancel">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Save grade boundaries</button>
+                  </div>
+                </form>`,
+                () => {
+                  $("grade-bands-cancel").onclick = closeModal;
+                  $("grade-bands-form").onsubmit = (event) => {
+                    event.preventDefault();
+                    const form = event.currentTarget;
+                    if (!form.reportValidity()) return;
+                    const values = new FormData(form);
+                    const nextBands = bands.map((band, index) => ({
+                      grade: String(values.get(`grade-${index}`)).trim(),
+                      minScore: Number(values.get(`score-${index}`)),
+                      gpa: Number(values.get(`gpa-${index}`)),
+                    }));
+                    const labels = nextBands.map((band) => band.grade.toLowerCase());
+                    const scores = nextBands.map((band) => band.minScore);
+                    const errorMessage = !nextBands.length
+                      ? "Add at least one grade boundary."
+                      : labels.some((label) => !label) || new Set(labels).size !== labels.length
+                        ? "Grade labels must be filled in and unique."
+                        : new Set(scores).size !== scores.length
+                          ? "Each minimum score must be unique."
+                          : nextBands.some((band) => band.minScore < 0 || band.minScore > 100 || band.gpa < 0 || band.gpa > Number(scale.maxGpa))
+                            ? "Score and GPA values must stay within the configured ranges."
+                            : !nextBands.some((band) => band.minScore === 0)
+                              ? "A grade band must start at zero to cover failing marks."
+                              : null;
+                    if (errorMessage) {
+                      const error = $("grade-bands-error");
+                      error.textContent = errorMessage;
+                      error.classList.remove("hidden");
+                      error.focus();
+                      return;
+                    }
+                    scale.bands = nextBands.sort((a, b) => b.minScore - a.minScore);
+                    recordAuditEvent("Grading boundaries updated", scale.name);
+                    closeModal();
+                    toast("Grade boundaries updated");
+                    renderPage();
+                  };
+                }
+              );
+            };
+          });
+          main.querySelectorAll("[data-default-scale]").forEach((button) => {
+            button.onclick = (event) => {
+              event.stopPropagation();
+              const scale = db.grading.find((item) => item.id === button.dataset.defaultScale);
+              if (!scale?.isActive) {
+                toast("Only an active grading scale can be selected as default.", "error");
+                return;
+              }
+              openModal(
+                "Change default grading scale",
+                "The default scale determines grade and GPA calculations in mark entry.",
+                `<div class="stack-sm"><p>Use <strong>${esc(scale.name)}</strong> for future mark calculations?</p><div class="row approval-actions"><button type="button" class="btn btn-outline" id="default-scale-cancel">Cancel</button><button type="button" class="btn btn-primary" id="default-scale-confirm">Set as default</button></div></div>`,
+                () => {
+                  $("default-scale-cancel").onclick = closeModal;
+                  $("default-scale-confirm").onclick = () => {
+                    db.grading.forEach((item) => { item.isDefault = item.id === scale.id; });
+                    recordAuditEvent("Default grading scale changed", scale.name);
+                    closeModal();
+                    toast(`${scale.name} is now the default scale.`);
+                    renderPage();
+                  };
+                }
+              );
+            };
+          });
+        },
       });
+      return;
     }
 
     // STUDENTS & PEOPLE
@@ -2264,12 +3297,26 @@
     }
 
     if (currentRoute === "/dashboard/students/new") {
-      const nextAdm = "ADM-2026-" + String(100 + db.students.length);
+      const currentSessionName = db.sessions.find((session) => session.isCurrent)?.name || "Unassigned session";
+      const admissionYear = currentSessionName.match(/^\d{4}/)?.[0] || String(new Date().getFullYear());
+      let nextAdmissionSequence = db.students.reduce((max, student) => Math.max(max, Number(student.admissionNumber.match(/(\d+)$/)?.[1] || 0)), 0) + 1;
+      let nextAdm = `ADM-${admissionYear}-${String(nextAdmissionSequence).padStart(4, "0")}`;
+      while (db.students.some((student) => student.admissionNumber === nextAdm)) {
+        nextAdmissionSequence += 1;
+        nextAdm = `ADM-${admissionYear}-${String(nextAdmissionSequence).padStart(4, "0")}`;
+      }
+      const activeClasses = db.classes.filter((item) => item.isActive);
+      const initialClass = activeClasses[0];
+      const initialSections = getSectionNames(initialClass || {});
+      const initialSection = initialSections[0] || "";
+      const nextRollFor = (className, sectionName) => db.students
+        .filter((student) => student.status === "active" && student.class === className && student.section === sectionName)
+        .reduce((max, student) => Math.max(max, Number(student.roll) || 0), 0) + 1;
       main.innerHTML = `
         <div class="page-header">
           <div class="page-eyebrow">People &amp; Enrollment</div>
           <h1>Student Admission</h1>
-          <p class="muted">Enroll a new student into the 2026–2027 academic session.</p>
+          <p class="muted">Enroll a student into ${esc(currentSessionName)} and assign a unique admission number and section roll.</p>
         </div>
 
         <div class="grid-sidebar">
@@ -2277,22 +3324,22 @@
             <div>
               <h3 class="card-title" style="margin-bottom:10px;">1. Student Profile</h3>
               <div class="grid-2">
-                <div class="field"><label>Full Name *</label><input id="adm-name" name="fullName" required placeholder="e.g. Samiul Haque" /></div>
-                <div class="field"><label>Gender</label><select id="adm-gender" name="gender"><option value="male">Male</option><option value="female">Female</option></select></div>
+                <div class="field"><label for="adm-name">Full Name *</label><input id="adm-name" name="fullName" required placeholder="e.g. Samiul Haque" /></div>
+                <div class="field"><label for="adm-gender">Gender</label><select id="adm-gender" name="gender"><option value="male">Male</option><option value="female">Female</option><option value="other">Other</option></select></div>
               </div>
             </div>
             <div>
               <h3 class="card-title" style="margin-bottom:10px;">2. Academic Placement</h3>
               <div class="grid-2">
-                <div class="field"><label>Class</label><select id="adm-class" name="class">${db.classes.map((c) => `<option>${esc(c.name)}</option>`).join("")}</select></div>
-                <div class="field"><label>Section</label><select id="adm-sec" name="section"><option>Section A</option><option>Section B</option></select></div>
+                <div class="field"><label for="adm-class">Class</label><select id="adm-class" name="class" required>${activeClasses.map((item) => `<option value="${esc(item.name)}" ${item.id === initialClass?.id ? "selected" : ""}>${esc(item.name)}</option>`).join("")}</select></div>
+                <div class="field"><label for="adm-sec">Section</label><select id="adm-sec" name="section" required>${initialSections.map((section) => `<option value="${esc(section)}">${esc(section)}</option>`).join("")}</select></div>
               </div>
             </div>
             <div>
               <h3 class="card-title" style="margin-bottom:10px;">3. Guardian &amp; Contact</h3>
               <div class="grid-2">
-                <div class="field"><label>Guardian Full Name</label><input id="adm-guard" name="guardian" placeholder="Parent / Guardian name" /></div>
-                <div class="field"><label>Contact Phone</label><input id="adm-phone" name="phone" placeholder="+88017XXXXXXXX" /></div>
+                <div class="field"><label for="adm-guard">Guardian Full Name *</label><input id="adm-guard" name="guardian" required placeholder="Parent / Guardian name" /></div>
+                <div class="field"><label for="adm-phone">Guardian Contact Phone *</label><input id="adm-phone" name="phone" type="tel" required placeholder="+880…" /></div>
               </div>
             </div>
             <div class="row" style="justify-content:flex-end;border-top:1px solid var(--border);padding-top:14px;">
@@ -2314,8 +3361,8 @@
               </div>
             </div>
             <div class="kv-grid">
-              <div class="kv-row"><span class="kv-key">Session</span><span class="kv-val">2026-2027</span></div>
-              <div class="kv-row"><span class="kv-key">Assigned Roll</span><span class="kv-val mono">#${db.students.length + 1}</span></div>
+              <div class="kv-row"><span class="kv-key">Session</span><span class="kv-val">${esc(currentSessionName)}</span></div>
+              <div class="kv-row"><span class="kv-key">Assigned Roll</span><span class="kv-val mono" id="prev-roll">#${nextRollFor(initialClass?.name || "", initialSection)}</span></div>
               <div class="kv-row"><span class="kv-key">Guardian</span><span class="kv-val" id="prev-guard">—</span></div>
               <div class="kv-row"><span class="kv-key">Status</span><span class="kv-val">${badgeHtml("active")}</span></div>
             </div>
@@ -2328,47 +3375,236 @@
         $("prev-name").textContent = val || "New Student";
         $("prev-init").textContent = val ? initials(val) : "NS";
       };
-      $("adm-class").onchange = $("adm-sec").onchange = () => {
+      const updateAdmissionPlacementPreview = () => {
+        const classRecord = activeClasses.find((item) => item.name === $("adm-class").value);
+        const sections = getSectionNames(classRecord || {});
+        const priorSection = $("adm-sec").value;
+        $("adm-sec").innerHTML = sections.map((section) => `<option value="${esc(section)}" ${section === priorSection ? "selected" : ""}>${esc(section)}</option>`).join("");
+        const section = sections.includes($("adm-sec").value) ? $("adm-sec").value : sections[0] || "";
         $("prev-class").textContent = `${$("adm-class").value} • ${$("adm-sec").value}`;
+        $("prev-roll").textContent = `#${nextRollFor($("adm-class").value, section)}`;
       };
+      $("adm-class").onchange = updateAdmissionPlacementPreview;
+      $("adm-sec").onchange = updateAdmissionPlacementPreview;
       $("adm-guard").oninput = (e) => {
         $("prev-guard").textContent = e.target.value.trim() || "—";
       };
 
       $("admit-form").onsubmit = (e) => {
         e.preventDefault();
+        if (!e.currentTarget.reportValidity()) return;
         const o = Object.fromEntries(new FormData(e.target).entries());
-        db.students.unshift({
-          id: "st-" + Date.now(),
+        const classRecord = activeClasses.find((item) => item.name === o.class);
+        if (!classRecord || !getSectionNames(classRecord).includes(o.section)) {
+          toast("Choose an active class and a configured section.", "error");
+          return;
+        }
+        if (db.students.some((student) => student.admissionNumber === nextAdm)) {
+          toast("The generated admission number is no longer available. Reload the admission form.", "error");
+          return;
+        }
+        const guardian = db.guardians.find((item) => item.phone.trim() === o.phone.trim())
+          || { id: `g-${Date.now()}`, fullName: o.guardian.trim(), phone: o.phone.trim(), email: "", occupation: "" };
+        if (!db.guardians.some((item) => item.id === guardian.id)) db.guardians.push(guardian);
+        const student = {
+          id: `st-${Date.now()}`,
           admissionNumber: nextAdm,
-          fullName: o.fullName,
+          fullName: o.fullName.trim(),
           class: o.class,
-          section: o.section || "Section A",
-          roll: db.students.length + 1,
+          section: o.section,
+          roll: nextRollFor(o.class, o.section),
           gender: o.gender,
           status: "active",
-          guardian: o.guardian || "Guardian",
-          phone: o.phone || "+8801700000000",
-        });
-        toast(`Student ${o.fullName} admitted (${nextAdm})`);
+          guardian: guardian.fullName,
+          guardianId: guardian.id,
+          phone: o.phone.trim(),
+          academicSession: currentSessionName,
+        };
+        db.students.unshift(student);
+        db.attendanceRoster[student.id] = "present";
+        recordAuditEvent("Student admitted", `${student.fullName} · ${student.admissionNumber}`);
+        toast(`Student ${student.fullName} admitted (${nextAdm}); roll ${student.roll}.`);
         navigate("/dashboard/students");
       };
       return;
     }
 
     if (currentRoute === "/dashboard/students/import") {
-      return renderCrudTable({
-        eyebrow: "People & Enrollment",
-        title: "Bulk Student Imports",
-        desc: "CSV & Excel batch import validation logs.",
-        rows: db.imports,
-        columns: [
-          { key: "type", label: "Dataset", type: "badge" },
-          { key: "status", label: "Batch Status", type: "badge" },
-          { key: "validRows", label: "Validated Rows", type: "progress", maxKey: "totalRows" },
-          { key: "createdAt", label: "Imported On", type: "mono" },
-        ],
-      });
+      const importColumns = [
+        { key: "fullName", label: "Full name" },
+        { key: "admissionNumber", label: "Admission number" },
+        { key: "class", label: "Class" },
+        { key: "section", label: "Section" },
+        { key: "roll", label: "Roll" },
+        { key: "gender", label: "Gender (optional)" },
+        { key: "guardian", label: "Guardian (optional)" },
+        { key: "phone", label: "Phone (optional)" },
+      ];
+      main.innerHTML = `
+        <div class="page-header between">
+          <div>
+            <div class="page-eyebrow">People &amp; Enrollment</div>
+            <h1>Bulk Student Imports</h1>
+            <p class="muted">Preview and validate student CSV rows before adding them to the demo roster.</p>
+          </div>
+          <button class="btn btn-outline btn-sm" id="download-student-template">${svgIcon("download", 14)} Download CSV template</button>
+        </div>
+        <div class="card stack-sm" style="margin-bottom:18px;">
+          <h2 class="card-title">Upload student roster</h2>
+          <p class="muted">CSV only in this demo. Required columns: fullName, admissionNumber, class, section, roll. Excel and server-side validation are not available.</p>
+          <label for="student-import-file">Student CSV file</label>
+          <input id="student-import-file" type="file" accept=".csv,text/csv" />
+          <span class="muted">Maximum file size: 2 MB. No records change until you commit the validated rows.</span>
+        </div>
+        ${studentImportPreview ? `
+          <div class="card stack-sm" style="margin-bottom:18px;">
+            <div class="between">
+              <div><h2 class="card-title">Import preview</h2><p class="muted">${esc(studentImportPreview.fileName)} · ${studentImportPreview.rows.length} data row(s)</p></div>
+              <div class="row"><span class="badge badge-green">${studentImportPreview.validRows.length} valid</span><span class="badge ${studentImportPreview.errors.length ? "badge-amber" : "badge-green"}">${studentImportPreview.errors.length} issue(s)</span></div>
+            </div>
+            ${studentImportPreview.errors.length ? `<div style="padding:12px;border:1px solid var(--warning);border-radius:8px;"><strong>Rows with issues will be skipped.</strong><ul>${studentImportPreview.errors.slice(0, 20).map((error) => `<li>${esc(error)}</li>`).join("")}</ul>${studentImportPreview.errors.length > 20 ? `<p>Showing the first 20 issues.</p>` : ""}</div>` : `<p class="muted">All rows passed validation.</p>`}
+            <div class="table-wrap"><table><thead><tr>${importColumns.slice(0, 5).map((col) => `<th>${esc(col.label)}</th>`).join("")}</tr></thead><tbody>
+              ${studentImportPreview.validRows.slice(0, 10).map((row) => `<tr><td>${esc(row.fullName)}</td><td class="mono">${esc(row.admissionNumber)}</td><td>${esc(row.class)}</td><td>${esc(row.section)}</td><td>${esc(row.roll)}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">No valid rows to import.</td></tr>`}
+            </tbody></table></div>
+            <button type="button" class="btn btn-primary" id="commit-student-import" ${studentImportPreview.validRows.length ? "" : "disabled"}>Import ${studentImportPreview.validRows.length} valid student(s)</button>
+          </div>` : ""}
+        <div class="table-shell">
+          <div class="table-toolbar"><strong>Import history</strong><span class="muted">${db.imports.length} batch(es)</span></div>
+          <div class="table-wrap"><table><thead><tr><th>Dataset</th><th>File / Batch</th><th>Status</th><th>Rows</th><th>Imported on</th></tr></thead><tbody>
+            ${db.imports.map((batch) => `<tr><td>${esc(batch.type || "students")}</td><td>${esc(batch.fileName || batch.id)}</td><td>${badgeHtml(batch.status)}</td><td>${Number(batch.validRows ?? batch.imported ?? 0)} / ${Number(batch.totalRows ?? batch.imported ?? 0)}</td><td class="mono">${esc(batch.createdAt || "—")}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">No imports recorded.</td></tr>`}
+          </tbody></table></div>
+        </div>`;
+      $("download-student-template").onclick = () => downloadCsv("student-import-template.csv", [], importColumns);
+      $("student-import-file").onchange = async (event) => {
+        const file = event.target.files?.[0];
+        studentImportPreview = null;
+        if (!file) { renderPage(); return; }
+        if (!file.name.toLowerCase().endsWith(".csv") || file.size > 2 * 1024 * 1024) {
+          toast(file.size > 2 * 1024 * 1024 ? "CSV file exceeds the 2 MB demo limit." : "Choose a .csv file.", "error");
+          renderPage();
+          return;
+        }
+        try {
+          const text = await file.text();
+          const records = [];
+          let record = [];
+          let field = "";
+          let quoted = false;
+          for (let i = 0; i < text.length; i += 1) {
+            const char = text[i];
+            if (quoted) {
+              if (char === '"' && text[i + 1] === '"') { field += '"'; i += 1; }
+              else if (char === '"') quoted = false;
+              else field += char;
+            } else if (char === '"' && field === "") quoted = true;
+            else if (char === ",") { record.push(field); field = ""; }
+            else if (char === "\n" || char === "\r") {
+              if (char === "\r" && text[i + 1] === "\n") i += 1;
+              record.push(field);
+              if (record.some((value) => value.trim())) records.push(record);
+              record = [];
+              field = "";
+            } else field += char;
+          }
+          if (quoted) throw new Error("The CSV has an unclosed quoted field.");
+          if (field || record.length) {
+            record.push(field);
+            if (record.some((value) => value.trim())) records.push(record);
+          }
+          const headers = records.shift()?.map((header) => header.replace(/^\uFEFF/, "").trim().toLowerCase().replace(/[^a-z0-9]/g, "")) || [];
+          const aliases = {
+            fullName: ["fullname", "studentname", "name"],
+            admissionNumber: ["admissionnumber", "admissionno", "admissionid"],
+            class: ["class", "classname"],
+            section: ["section", "sectionname"],
+            roll: ["roll", "rollnumber", "rollno"],
+            gender: ["gender"],
+            guardian: ["guardian", "guardianname"],
+            phone: ["phone", "guardianphone", "contact"],
+          };
+          const indexes = Object.fromEntries(Object.entries(aliases).map(([fieldName, names]) => [
+            fieldName, headers.findIndex((header) => names.includes(header)),
+          ]));
+          const missing = ["fullName", "admissionNumber", "class", "section", "roll"].filter((key) => indexes[key] < 0);
+          if (missing.length) throw new Error(`Missing required column(s): ${missing.join(", ")}.`);
+          const seenAdmissions = new Set(db.students.map((student) => student.admissionNumber.trim().toLowerCase()));
+          const seenRolls = new Set(db.students
+            .filter((student) => student.status === "active")
+            .map((student) => `${student.class.toLowerCase()}|${student.section.toLowerCase()}|${Number(student.roll)}`));
+          const validRows = [];
+          const errors = [];
+          const read = (cells, key) => (indexes[key] < 0 ? "" : String(cells[indexes[key]] || "").trim());
+          records.forEach((cells, index) => {
+            const rowNumber = index + 2;
+            const row = {
+              fullName: read(cells, "fullName"),
+              admissionNumber: read(cells, "admissionNumber"),
+              class: read(cells, "class"),
+              section: read(cells, "section"),
+              roll: Number(read(cells, "roll")),
+              gender: read(cells, "gender").toLowerCase(),
+              guardian: read(cells, "guardian"),
+              phone: read(cells, "phone"),
+            };
+            const rowErrors = [];
+            if (!row.fullName) rowErrors.push("full name is required");
+            if (!row.admissionNumber) rowErrors.push("admission number is required");
+            const admissionKey = row.admissionNumber.toLowerCase();
+            if (admissionKey && seenAdmissions.has(admissionKey)) rowErrors.push("admission number already exists");
+            if (admissionKey) seenAdmissions.add(admissionKey);
+            const classRecord = db.classes.find((item) => item.isActive && item.name.toLowerCase() === row.class.toLowerCase());
+            if (!classRecord) rowErrors.push("class is not an active configured class");
+            const sectionMatch = row.section.match(/^(?:section\s*)?([a-j])$/i);
+            if (!sectionMatch || (classRecord && sectionMatch[1].toUpperCase().charCodeAt(0) - 64 > classRecord.sections)) rowErrors.push("section is not configured for this class");
+            if (!Number.isInteger(row.roll) || row.roll < 1) rowErrors.push("roll must be a positive whole number");
+            else {
+              const normalizedSection = sectionMatch ? `Section ${sectionMatch[1].toUpperCase()}` : row.section;
+              const rollKey = `${row.class.toLowerCase()}|${normalizedSection.toLowerCase()}|${row.roll}`;
+              if (seenRolls.has(rollKey)) rowErrors.push("roll is duplicated in this class and section");
+              seenRolls.add(rollKey);
+            }
+            if (row.gender && !["male", "female", "other"].includes(row.gender)) rowErrors.push("gender must be male, female, or other");
+            if (rowErrors.length) errors.push(`Row ${rowNumber}: ${rowErrors.join("; ")}.`);
+            else {
+              row.section = `Section ${sectionMatch[1].toUpperCase()}`;
+              validRows.push(row);
+            }
+          });
+          studentImportPreview = { fileName: file.name, rows: records, validRows, errors };
+        } catch (error) {
+          studentImportPreview = { fileName: file.name, rows: [], validRows: [], errors: [error.message || "Could not read the CSV file."] };
+        }
+        renderPage();
+      };
+      if ($("commit-student-import")) {
+        $("commit-student-import").onclick = () => {
+          if (!studentImportPreview?.validRows.length) return;
+          const imported = studentImportPreview.validRows.map((row, index) => ({
+            id: `st-import-${Date.now()}-${index}`,
+            ...row,
+            status: "active",
+          }));
+          imported.forEach((student) => { db.attendanceRoster[student.id] = "present"; });
+          db.students.push(...imported);
+          const totalRows = studentImportPreview.rows.length;
+          const now = new Date();
+          db.imports.unshift({
+            id: `imp-${Date.now()}`,
+            type: "students",
+            fileName: studentImportPreview.fileName,
+            status: studentImportPreview.errors.length ? "completed_with_errors" : "committed",
+            totalRows,
+            validRows: imported.length,
+            rejectedRows: studentImportPreview.errors.length,
+            createdAt: formatLocalDate(now),
+          });
+          recordAuditEvent("Student CSV import committed", `${imported.length} student(s) from ${studentImportPreview.fileName}`);
+          studentImportPreview = null;
+          toast(`${imported.length} student record(s) added to the roster.`);
+          renderPage();
+        };
+      }
+      return;
     }
 
     if (currentRoute === "/dashboard/students/promotions") {
@@ -2384,6 +3620,7 @@
           { key: "count", label: "Students" },
           { key: "status", label: "Status", type: "badge" },
         ],
+        canEditRows: false,
         rowActions: (r, idx) =>
           r.status === "draft"
             ? `<button class="btn btn-primary btn-xs" data-commit="${idx}">Commit Batch</button>`
@@ -2392,9 +3629,33 @@
       main.querySelectorAll("[data-commit]").forEach((b) => {
         b.onclick = (e) => {
           e.stopPropagation();
-          db.promotions[b.dataset.commit].status = "committed";
-          toast("Promotion batch committed");
-          renderPage();
+          const promotion = db.promotions[Number(b.dataset.commit)];
+          const [fromClass, toClass] = promotion.class.split(" → ").map((value) => value.trim());
+          const eligibleStudents = db.students.filter((student) => student.status === "active" && student.class === fromClass);
+          if (!eligibleStudents.length) {
+            toast(`No active students are currently enrolled in ${fromClass}.`, "error");
+            return;
+          }
+          openModal(
+            "Commit student promotion",
+            "Review the impact before updating active student records.",
+            `<div class="stack-sm">
+              <p><strong>${eligibleStudents.length}</strong> matching active student record(s) in this demo will move from <strong>${esc(fromClass)}</strong> to <strong>${esc(toClass)}</strong>.</p>
+              <p class="muted">The batch lists ${Number(promotion.count) || 0} school records; only the records represented in this demo can be updated here.</p>
+              <button type="button" class="btn btn-primary btn-full" id="confirm-promotion-commit">Update student records</button>
+            </div>`,
+            () => {
+              $("confirm-promotion-commit").onclick = () => {
+                eligibleStudents.forEach((student) => { student.class = toClass; });
+                promotion.status = "committed";
+                promotion.mockStudentCount = eligibleStudents.length;
+                recordAuditEvent("Student promotion batch committed", `${fromClass} → ${toClass}`);
+                closeModal();
+                toast(`${eligibleStudents.length} student record(s) promoted to ${toClass}.`);
+                renderPage();
+              };
+            }
+          );
         };
       });
       return;
@@ -2483,24 +3744,28 @@
 
     if (currentRoute === "/dashboard/students/certificates") {
       const selfStu = policy.selfStudentId ? db.students.find((s) => s.id === policy.selfStudentId) : null;
-      const scopedCerts = selfStu ? db.certificates.filter((c) => c.student === selfStu.fullName) : db.certificates;
-      const cert = scopedCerts.find((c) => c.id === selectedCertId) || scopedCerts[0] || db.certificates[0];
+      const scopedCerts = selfStu
+        ? db.certificates.filter((item) => item.studentId === selfStu.id || item.student === selfStu.fullName)
+        : db.certificates;
+      const cert = scopedCerts.find((item) => item.id === selectedCertId) || scopedCerts[0] || null;
       const canIssue = canAccessRoute(currentRole.id, "/dashboard/students/new");
+      const certStudent = cert && (db.students.find((item) => item.id === cert.studentId) || db.students.find((item) => item.fullName === cert.student));
       main.innerHTML = `
         <div class="page-header between no-print">
           <div>
             <div class="page-eyebrow">People &amp; Credentials</div>
             <h1>Official Certificates</h1>
-            <p class="muted">${canIssue ? "Issue, verify, and print transfer and character certificates." : "View and print issued student certificates."}</p>
+            <p class="muted">${canIssue ? "Issue, verify, and print student credentials. Voided certificates remain in the register for audit." : "View and print your issued student credentials."}</p>
           </div>
           <div class="row">
-            <select id="cert-sel">${scopedCerts.map((c) => `<option value="${c.id}" ${c.id === cert.id ? "selected" : ""}>${esc(c.serial)} &mdash; ${esc(c.student)}</option>`).join("")}</select>
+            ${scopedCerts.length ? `<div class="field"><label for="cert-sel">Certificate</label><select id="cert-sel">${scopedCerts.map((item) => `<option value="${esc(item.id)}" ${item.id === cert.id ? "selected" : ""}>${esc(item.serial)} — ${esc(item.student)} (${esc(item.status)})</option>`).join("")}</select></div>` : ""}
             ${canIssue ? `<button class="btn btn-outline btn-sm" id="cert-new-btn">${svgIcon("plus", 14)} Issue Certificate</button>` : ""}
-            <button class="btn btn-primary btn-sm" onclick="window.print()">${svgIcon("printer", 14)} Print</button>
+            ${cert?.status === "issued" ? `<button class="btn btn-primary btn-sm" id="cert-print-btn">${svgIcon("printer", 14)} Print</button>` : ""}
+            ${canIssue && cert?.status === "issued" ? `<button class="btn btn-danger btn-sm" id="cert-void-btn">Void certificate</button>` : ""}
           </div>
         </div>
 
-        <div class="cert-frame" style="text-align:center;">
+        ${cert ? `<div class="cert-frame" style="text-align:center;">
           <div style="width:52px;height:52px;border-radius:999px;background:#0f172a;color:#fff;margin:0 auto 12px;display:flex;align-items:center;justify-content:center;">
             ${svgIcon("award", 24)}
           </div>
@@ -2510,47 +3775,102 @@
           <div style="margin:26px 0 14px;display:inline-block;padding:5px 18px;border-top:2px solid #ea580c;border-bottom:2px solid #ea580c;">
             <span style="text-transform:uppercase;letter-spacing:0.14em;font-weight:700;font-size:15px;">${esc(cert.type)}</span>
           </div>
+          ${cert.status === "void" ? `<p class="badge badge-red" role="status">VOID — NOT VALID</p>` : ""}
 
           <p style="max-width:580px;margin:12px auto 32px;font-size:15.5px;line-height:1.7;color:#1e293b;">
-            This is to certify that <strong>${esc(cert.student)}</strong> has been a bonafide student of this institution during the academic year <strong>2026–2027</strong>, has maintained satisfactory academic standing, and bears a good moral character.
+            This is to certify that <strong>${esc(cert.student)}</strong>${certStudent ? `, ${esc(certStudent.class)} ${esc(certStudent.section)},` : ""} has been a student of this institution during the academic year <strong>${esc(cert.academicYear || db.sessions.find((session) => session.isCurrent)?.name || "the current academic year")}</strong>${cert.remarks ? `; ${esc(cert.remarks)}` : "."}
           </p>
 
-          <div class="between" style="max-width:600px;margin:42px auto 0;font-size:12px;color:#475569;">
+          <div class="signature-row" style="max-width:600px;margin:28px auto 0;">
             <div style="text-align:left;">
               <div><strong>Serial No:</strong> <span class="mono">${esc(cert.serial)}</span></div>
               <div><strong>Issued On:</strong> <span class="mono">${esc(cert.issuedAt)}</span></div>
+              ${cert.voidReason ? `<div><strong>Void reason:</strong> ${esc(cert.voidReason)}</div>` : ""}
             </div>
-            <div style="border-top:1px solid #475569;padding-top:5px;width:160px;text-align:center;">Registrar</div>
-            <div style="border-top:1px solid #475569;padding-top:5px;width:160px;text-align:center;">Principal Signature</div>
+            <div class="signature-line">Registrar</div>
+            <div class="signature-line">Principal Signature</div>
           </div>
-        </div>`;
+        </div>` : `<div class="card"><h2>No certificate on file</h2><p class="muted">${selfStu ? "The school has not issued a certificate for your record yet." : "Issue a certificate from an active student record to create a traceable school credential."}</p></div>`}`;
 
-      $("cert-sel").onchange = (e) => { selectedCertId = e.target.value; renderPage(); };
+      if ($("cert-sel"))       if ($("cert-sel")) $("cert-sel").onchange = (e) => { selectedCertId = e.target.value; renderPage(); };
+      if ($("cert-print-btn")) $("cert-print-btn").onclick = () => window.print();
+      if ($("cert-print-btn")) $("cert-print-btn").onclick = () => window.print();
       if ($("cert-new-btn")) $("cert-new-btn").onclick = () => {
         openModal(
           "Issue Certificate",
-          "Generate a new serialized student certificate.",
+          "Issue a serial-numbered certificate against a student and academic session.",
           `<form id="cert-form" class="stack-sm">
-            <div class="field"><label>Certificate Type</label><select name="type"><option>Character Certificate</option><option>Transfer Certificate</option><option>Bonafide Certificate</option></select></div>
-            <div class="field"><label>Student</label><select name="student">${db.students.map((s) => `<option>${esc(s.fullName)}</option>`).join("")}</select></div>
+            <div class="field"><label for="cert-type">Certificate type</label><select id="cert-type" name="type" required><option>Character Certificate</option><option>Transfer Certificate</option><option>Bonafide Certificate</option></select></div>
+            <div class="field"><label for="cert-student">Student</label><select id="cert-student" name="studentId" required><option value="" selected disabled>Select a student</option>${db.students.filter((student) => student.status === "active").map((student) => `<option value="${esc(student.id)}">${esc(student.admissionNumber)} — ${esc(student.fullName)} (${esc(student.class)} ${esc(student.section)})</option>`).join("")}</select></div>
+            <div class="field"><label for="cert-remarks">Certificate statement (optional)</label><textarea id="cert-remarks" name="remarks" maxlength="300" placeholder="Add a verified detail for this certificate"></textarea></div>
             <div class="row" style="justify-content:flex-end;"><button type="submit" class="btn btn-primary">Issue Certificate</button></div>
           </form>`,
           () => {
             $("cert-form").onsubmit = (e) => {
               e.preventDefault();
+              if (!e.currentTarget.reportValidity()) return;
               const o = Object.fromEntries(new FormData(e.target).entries());
+              const student = db.students.find((item) => item.id === o.studentId && item.status === "active");
+              if (!student) {
+                toast("Choose an active student record before issuing a certificate.", "error");
+                return;
+              }
+              const issueYear = new Date().getFullYear();
+              const nextSerial = Math.max(0, ...db.certificates.map((item) => {
+                const match = String(item.serial).match(/-(\d+)$/);
+                return match ? Number(match[1]) : 0;
+              })) + 1;
+              const serialPrefix = o.type === "Transfer Certificate" ? "TC" : "CERT";
               const newCert = {
-                id: "cert-" + Date.now(),
-                serial: "CERT-2026-0" + (12 + db.certificates.length),
+                id: `cert-${Date.now()}`,
+                serial: `${serialPrefix}-${issueYear}-${String(nextSerial).padStart(3, "0")}`,
                 type: o.type,
-                student: o.student,
+                studentId: student.id,
+                student: student.fullName,
+                academicYear: db.sessions.find((session) => session.isCurrent)?.name || "",
+                remarks: o.remarks.trim(),
                 status: "issued",
-                issuedAt: "2026-12-17",
+                issuedAt: formatLocalDate(),
+                issuedBy: currentRole.email || currentRole.name,
               };
               db.certificates.unshift(newCert);
               selectedCertId = newCert.id;
+              recordAuditEvent("student_certificate_issued", `${newCert.serial} · ${student.fullName} · ${newCert.type}`);
               closeModal();
-              toast("Certificate issued");
+              toast(`Certificate ${newCert.serial} issued.`);
+              renderPage();
+            };
+          }
+        );
+      };
+      if ($("cert-void-btn")) $("cert-void-btn").onclick = () => {
+        openModal(
+          "Void certificate",
+          "The serial stays in the register and the printed document will be marked invalid.",
+          `<form id="cert-void-form" class="stack-sm"><div class="field"><label for="cert-void-reason">Reason for voiding</label><textarea id="cert-void-reason" name="reason" required maxlength="300" placeholder="Explain why this certificate must be voided"></textarea></div><p id="cert-void-error" class="field-error hidden" role="alert"></p><div class="row approval-actions"><button type="button" class="btn btn-outline" id="cert-void-cancel">Cancel</button><button type="submit" class="btn btn-danger">Void certificate</button></div></form>`,
+          () => {
+            $("cert-void-cancel").onclick = closeModal;
+            $("cert-void-form").onsubmit = (event) => {
+              event.preventDefault();
+              const reason = $("cert-void-reason").value.trim();
+              if (!canIssue || cert.status !== "issued") {
+                closeModal();
+                toast("This certificate was already updated or your role can no longer void it.", "error");
+                return;
+              }
+              if (!reason) {
+                $("cert-void-error").textContent = "Enter a reason for the audit record.";
+                $("cert-void-error").classList.remove("hidden");
+                $("cert-void-reason").focus();
+                return;
+              }
+              cert.status = "void";
+              cert.voidReason = reason;
+              cert.voidedAt = formatLocalDate();
+              cert.voidedBy = currentRole.email || currentRole.name;
+              recordAuditEvent("student_certificate_voided", `${cert.serial} · ${reason}`);
+              closeModal();
+              toast(`${cert.serial} has been voided.`);
               renderPage();
             };
           }
@@ -2644,6 +3964,12 @@
     if (currentRoute === "/dashboard/fees/collect") {
       const st = db.students.find((s) => s.id === selectedFeeStudentId) || db.students[1];
       const invs = db.invoices.filter((i) => i.studentId === st.id);
+      const openInvoices = invs.filter((invoice) => invoice.netAmount > invoice.paidAmount);
+      if (!openInvoices.some((invoice) => invoice.id === selectedFeeInvoiceId)) {
+        selectedFeeInvoiceId = openInvoices[0]?.id || null;
+      }
+      const selectedInvoice = openInvoices.find((invoice) => invoice.id === selectedFeeInvoiceId) || null;
+      const selectedInvoiceDue = selectedInvoice ? selectedInvoice.netAmount - selectedInvoice.paidAmount : 0;
       const totalBilled = invs.reduce((s, i) => s + i.netAmount, 0);
       const totalPaid = invs.reduce((s, i) => s + i.paidAmount, 0);
       const balanceDue = Math.max(0, totalBilled - totalPaid);
@@ -2706,8 +4032,12 @@
                 : ""
             }
             <div class="field">
-              <label>${balanceDue > 0 ? "Payment Amount (৳)" : "Advance Payment Amount (৳)"}</label>
-              <input id="pay-amount-input" name="amount" type="number" min="1" value="${balanceDue > 0 ? balanceDue : ""}" placeholder="${balanceDue > 0 ? balanceDue : "Enter advance amount (optional)"}" required />
+              ${openInvoices.length ? `<label for="pay-invoice-input">Invoice to settle</label>
+              <select id="pay-invoice-input" name="invoiceId" required>
+                ${openInvoices.map((invoice) => `<option value="${esc(invoice.id)}" ${invoice.id === selectedFeeInvoiceId ? "selected" : ""}>${esc(invoice.invoiceNumber)} · ${esc(invoice.period)} · Due ${fmtCurrency(invoice.netAmount - invoice.paidAmount)}</option>`).join("")}
+              </select>` : ""}
+              <label for="pay-amount-input">${selectedInvoice ? "Payment Amount (৳)" : "Unallocated Advance Amount (৳)"}</label>
+              <input id="pay-amount-input" name="amount" type="number" min="1" step="0.01" ${selectedInvoice ? `max="${selectedInvoiceDue}"` : ""} value="${selectedInvoice ? selectedInvoiceDue : ""}" placeholder="${selectedInvoice ? selectedInvoiceDue : "Enter advance amount"}" required />
             </div>
             <div class="field">
               <label>Payment Channel</label>
@@ -2751,9 +4081,12 @@
             : ""
         }`;
 
-      $("fee-st-sel").onchange = (e) => { selectedFeeStudentId = e.target.value; lastReceipt = null; renderPage(); };
+      $("fee-st-sel").onchange = (e) => { selectedFeeStudentId = e.target.value; selectedFeeInvoiceId = null; lastReceipt = null; renderPage(); };
+      if ($("pay-invoice-input")) {
+        $("pay-invoice-input").onchange = (e) => { selectedFeeInvoiceId = e.target.value; renderPage(); };
+      }
       if ($("fill-due-btn")) {
-        $("fill-due-btn").onclick = () => { $("pay-amount-input").value = balanceDue; };
+        $("fill-due-btn").onclick = () => { $("pay-amount-input").value = selectedInvoiceDue; };
       }
       main.querySelectorAll("[data-ch]").forEach((btn) => {
         btn.onclick = () => {
@@ -2767,20 +4100,36 @@
         const fd = new FormData(e.target);
         const amt = Number(fd.get("amount"));
         const ch = fd.get("channel");
+        if (!Number.isFinite(amt) || amt <= 0 || (selectedInvoice && amt > selectedInvoiceDue)) {
+          toast(selectedInvoice ? `Enter an amount from ৳1 to ${fmtCurrency(selectedInvoiceDue)} for this invoice.` : "Enter a valid payment amount.", "error");
+          return;
+        }
+        const now = new Date();
+        const paidAt = formatLocalDate(now);
         const rcpt = {
           id: "pay-" + Date.now(),
-          receiptNumber: "RCPT-2026-" + Math.floor(2000 + Math.random() * 900),
+          receiptNumber: `RCPT-${now.getFullYear()}-${String(Date.now()).slice(-8)}`,
           studentName: st.fullName,
+          ...(selectedInvoice ? { invoiceId: selectedInvoice.id, invoiceNumber: selectedInvoice.invoiceNumber } : { allocation: "unallocated_advance" }),
           amount: amt,
           channel: ch,
           status: "completed",
-          paidAt: "2026-12-17",
+          paidAt,
         };
         db.payments.unshift(rcpt);
-        if (invs[0]) {
-          invs[0].paidAmount += amt;
-          invs[0].status = invs[0].paidAmount >= invs[0].netAmount ? "paid" : "partially_paid";
+        if (selectedInvoice) {
+          selectedInvoice.paidAmount += amt;
+          selectedInvoice.status = selectedInvoice.paidAmount >= selectedInvoice.netAmount ? "paid" : "partially_paid";
         }
+        const account = ({ cash: "cash", card: "bank", bank_slip: "bank", mobile: "mobile_wallet" })[ch] || "cash";
+        recordLedgerEntry({
+          date: paidAt,
+          direction: "income",
+          account,
+          description: `Fee Receipt ${rcpt.receiptNumber}`,
+          amount: amt,
+        });
+        recordAuditEvent("Fee payment recorded", `${rcpt.receiptNumber} · ${st.fullName}`);
         lastReceipt = rcpt;
         toast(`Payment of ${fmtCurrency(amt)} recorded`);
         renderPage();
@@ -2791,11 +4140,15 @@
     if (currentRoute === "/dashboard/fees/invoices") {
       const selfStu = policy.selfStudentId ? db.students.find((s) => s.id === policy.selfStudentId) : null;
       const scopedInvs = selfStu ? db.invoices.filter((i) => i.studentId === selfStu.id) : db.invoices;
+      const canGenerate = ["admin", "accountant"].includes(currentUser.roleId);
       return renderCrudTable({
         eyebrow: "Finance",
         title: "Fee Invoices",
         desc: selfStu ? `Billing invoices for ${selfStu.fullName}.` : "Student billing invoices and settlement progress.",
         rows: scopedInvs,
+        extraActionsHtml: canGenerate
+          ? `<button type="button" class="btn btn-primary btn-sm" id="generate-invoices-btn">${svgIcon("plus", 14)} Generate class invoices</button>`
+          : "",
         columns: [
           { key: "invoiceNumber", label: "Invoice #", type: "mono" },
           { key: "studentName", label: "Student", type: "person", subKey: "period" },
@@ -2803,6 +4156,138 @@
           { key: "paidAmount", label: "Settlement", type: "progress", maxKey: "netAmount" },
           { key: "status", label: "Status", type: "badge" },
         ],
+        onMount: () => {
+          if (!$("generate-invoices-btn")) return;
+          $("generate-invoices-btn").onclick = () => {
+            const activeFeeHeads = db.feeHeads.filter((item) => item.isActive && Number(item.amount) > 0);
+            if (!activeFeeHeads.length) {
+              toast("Add at least one active fee head before generating invoices.", "error");
+              return;
+            }
+            const classesWithStudents = [...new Set(db.students.filter((student) => student.status === "active").map((student) => student.class))];
+            if (!classesWithStudents.length) {
+              toast("No active students are available for billing.", "error");
+              return;
+            }
+            const currentSession = db.sessions.find((session) => session.isCurrent) || db.sessions[0];
+            const today = formatLocalDate();
+            const currentPeriod = today.slice(0, 7);
+            openModal(
+              "Generate class invoices",
+              "Create one invoice per active student, using a snapshot of the selected fee heads. Existing invoices for the same student and period are skipped.",
+              `<form id="invoice-generation-form" class="stack-sm">
+                <div id="invoice-generation-fields">
+                  <div class="field"><label for="invoice-class">Class</label><select id="invoice-class" name="className" required>${classesWithStudents.map((className) => `<option value="${esc(className)}">${esc(className)}</option>`).join("")}</select></div>
+                  <div class="field"><label for="invoice-session">Academic session</label><select id="invoice-session" name="sessionName" required>${db.sessions.filter((session) => session.isActive).map((session) => `<option value="${esc(session.name)}" ${session.name === currentSession?.name ? "selected" : ""}>${esc(session.name)}${session.isCurrent ? " (Current)" : ""}</option>`).join("")}</select></div>
+                  <div class="field"><label for="invoice-period">Billing period</label><input id="invoice-period" name="period" type="month" value="${esc(currentPeriod)}" required /></div>
+                  <fieldset class="field"><legend>Fee heads included</legend>${activeFeeHeads.map((feeHead, index) => `<label class="row" for="invoice-fee-${index}" style="justify-content:space-between;"><span><input id="invoice-fee-${index}" type="checkbox" name="feeHeadIds" value="${esc(feeHead.id)}" checked /> ${esc(feeHead.name)}</span><strong>${fmtCurrency(feeHead.amount)}</strong></label>`).join("")}</fieldset>
+                </div>
+                <div id="invoice-generation-preview" class="card hidden" aria-live="polite"></div>
+                <p id="invoice-generation-error" class="field-error hidden" role="alert"></p>
+                <div class="row approval-actions"><button type="button" class="btn btn-outline" id="invoice-generation-cancel">Cancel</button><button type="button" class="btn btn-outline hidden" id="invoice-generation-back">Edit batch</button><button type="submit" class="btn btn-primary" id="invoice-generation-submit">Review invoice batch</button></div>
+              </form>`,
+              () => {
+                $("invoice-generation-cancel").onclick = closeModal;
+                let batchPreview = null;
+                $("invoice-generation-back").onclick = () => {
+                  batchPreview = null;
+                  $("invoice-generation-fields").classList.remove("hidden");
+                  $("invoice-generation-preview").classList.add("hidden");
+                  $("invoice-generation-back").classList.add("hidden");
+                  $("invoice-generation-submit").textContent = "Review invoice batch";
+                  $("invoice-generation-error").classList.add("hidden");
+                };
+                $("invoice-generation-form").onsubmit = (event) => {
+                  event.preventDefault();
+                  const form = event.currentTarget;
+                  if (!batchPreview && !form.reportValidity()) return;
+                  if (!canGenerate || !["admin", "accountant"].includes(currentUser.roleId)) {
+                    toast("Your role can no longer generate invoices.", "error");
+                    closeModal();
+                    return;
+                  }
+                  if (batchPreview) {
+                    const billableStudents = db.students.filter((student) =>
+                      batchPreview.studentIds.includes(student.id)
+                      && student.status === "active"
+                      && student.class === batchPreview.className
+                      && !db.invoices.some((invoice) => invoice.studentId === student.id && invoice.period === batchPreview.period)
+                    );
+                    if (billableStudents.length !== batchPreview.studentIds.length) {
+                      $("invoice-generation-fields").classList.remove("hidden");
+                      $("invoice-generation-preview").classList.add("hidden");
+                      $("invoice-generation-back").classList.add("hidden");
+                      $("invoice-generation-submit").textContent = "Review invoice batch";
+                      batchPreview = null;
+                      $("invoice-generation-error").textContent = "The student roster or duplicate invoices changed. Review the batch again before generating.";
+                      $("invoice-generation-error").classList.remove("hidden");
+                      return;
+                    }
+                    let sequence = db.invoices.filter((invoice) => invoice.period === batchPreview.period).length + 1;
+                    billableStudents.forEach((student) => {
+                      const invoiceNumber = `INV-${batchPreview.period.replace("-", "")}-${String(sequence).padStart(3, "0")}`;
+                      db.invoices.unshift({
+                        id: `inv-${Date.now()}-${sequence}`,
+                        invoiceNumber,
+                        studentId: student.id,
+                        studentName: student.fullName,
+                        period: batchPreview.period,
+                        sessionName: batchPreview.sessionName,
+                        lineItems: batchPreview.feeHeads.map((feeHead) => ({ feeHeadId: feeHead.id, name: feeHead.name, amount: Number(feeHead.amount) })),
+                        netAmount: batchPreview.amount,
+                        paidAmount: 0,
+                        status: "open",
+                        issuedAt: today,
+                      });
+                      sequence += 1;
+                    });
+                    recordAuditEvent("fee_invoices_generated", `${billableStudents.length} invoices · ${batchPreview.className} · ${batchPreview.period} · ${money(batchPreview.amount)} each`);
+                    closeModal();
+                    toast(`${billableStudents.length} invoice(s) generated; ${batchPreview.skippedCount} duplicate(s) skipped.`);
+                    renderPage();
+                    return;
+                  }
+                  const values = Object.fromEntries(new FormData(form).entries());
+                  const feeHeadIds = [...form.querySelectorAll("input[name='feeHeadIds']:checked")].map((input) => input.value);
+                  const feeHeads = activeFeeHeads.filter((feeHead) => feeHeadIds.includes(feeHead.id));
+                  const error = $("invoice-generation-error");
+                  if (!feeHeads.length) {
+                    error.textContent = "Select at least one fee head.";
+                    error.classList.remove("hidden");
+                    return;
+                  }
+                  const amount = feeHeads.reduce((sum, feeHead) => sum + Number(feeHead.amount), 0);
+                  const studentsToBill = db.students.filter((student) => student.status === "active" && student.class === values.className);
+                  const billableStudents = studentsToBill.filter((student) =>
+                    !db.invoices.some((invoice) => invoice.studentId === student.id && invoice.period === values.period)
+                  );
+                  if (!billableStudents.length) {
+                    error.textContent = studentsToBill.length
+                      ? "Every active student in this class already has an invoice for the selected period."
+                      : "No active students were found for the selected class.";
+                    error.classList.remove("hidden");
+                    return;
+                  }
+                  batchPreview = {
+                    className: values.className,
+                    sessionName: values.sessionName,
+                    period: values.period,
+                    studentIds: billableStudents.map((student) => student.id),
+                    skippedCount: studentsToBill.length - billableStudents.length,
+                    feeHeads: feeHeads.map((feeHead) => ({ id: feeHead.id, name: feeHead.name, amount: Number(feeHead.amount) })),
+                    amount,
+                  };
+                  $("invoice-generation-fields").classList.add("hidden");
+                  $("invoice-generation-preview").innerHTML = `<h3>Batch summary</h3><p>${billableStudents.length} active student(s) · ${esc(values.className)} · ${esc(values.sessionName)} · ${esc(values.period)}</p><ul>${batchPreview.feeHeads.map((feeHead) => `<li>${esc(feeHead.name)} — ${money(feeHead.amount)}</li>`).join("")}</ul><p><strong>${money(amount)} per student</strong> · ${money(amount * billableStudents.length)} total${batchPreview.skippedCount ? ` · ${batchPreview.skippedCount} duplicate(s) skipped` : ""}</p>`;
+                  $("invoice-generation-preview").classList.remove("hidden");
+                  $("invoice-generation-back").classList.remove("hidden");
+                  $("invoice-generation-submit").textContent = `Generate ${billableStudents.length} invoice(s)`;
+                  error.classList.add("hidden");
+                };
+              }
+            );
+          };
+        },
       });
     }
 
@@ -2860,52 +4345,141 @@
           { key: "reason", label: "Justification" },
           { key: "status", label: "Status", type: "badge" },
         ],
-        rowActions: (r, idx) =>
+        rowActions: (r) =>
           r.status === "pending"
-            ? `<button class="btn btn-success btn-xs" data-fapp="${idx}">Approve</button> <button class="btn btn-danger btn-xs" data-frej="${idx}">Reject</button>`
+            ? `<button type="button" class="btn btn-success btn-xs" data-request-kind="fee" data-request-id="${esc(r.id)}" data-request-decision="approved">Approve</button> <button type="button" class="btn btn-danger btn-xs" data-request-kind="fee" data-request-id="${esc(r.id)}" data-request-decision="rejected">Decline</button>`
             : `<span class="muted">Done</span>`,
       });
-      main.querySelectorAll("[data-fapp]").forEach((b) => {
+      main.querySelectorAll("[data-request-kind]").forEach((b) => {
         b.onclick = (e) => {
           e.stopPropagation();
-          db.approvals[b.dataset.fapp].status = "approved";
-          toast("Waiver approved");
-          renderSidebar();
-          renderPage();
-        };
-      });
-      main.querySelectorAll("[data-frej]").forEach((b) => {
-        b.onclick = (e) => {
-          e.stopPropagation();
-          db.approvals[b.dataset.frej].status = "rejected";
-          toast("Waiver rejected", "error");
-          renderSidebar();
-          renderPage();
+          confirmRequestDecision(b.dataset.requestKind, b.dataset.requestId, b.dataset.requestDecision);
         };
       });
       return;
     }
 
     if (currentRoute === "/dashboard/expenses") {
+      const canRecord = ["admin", "accountant"].includes(currentUser.roleId);
+      const canApprove = ["admin", "principal"].includes(currentUser.roleId);
       return renderCrudTable({
         eyebrow: "Finance",
         title: "Operating Expenses",
-        desc: "Campus expenditure vouchers and posted disbursements.",
+        desc: "Record campus spending, route vouchers for approval, and post approved disbursements to the ledger.",
         rows: db.expenses,
         columns: [
           { key: "voucher", label: "Voucher #", type: "mono" },
+          { key: "date", label: "Date", type: "mono" },
           { key: "category", label: "Category", bold: true },
           { key: "description", label: "Description" },
+          { key: "account", label: "Paid from", type: "badge" },
           { key: "amount", label: "Amount", type: "currency" },
           { key: "status", label: "Status", type: "badge" },
         ],
-        createLabel: "Record Expense",
+        createLabel: canRecord ? "New Expense Voucher" : null,
+        submitLabel: "Submit for approval",
         createFields: [
+          { name: "date", label: "Expense date", type: "date", required: true, value: formatLocalDate() },
           { name: "category", label: "Category", required: true, placeholder: "Maintenance" },
-          { name: "description", label: "Description", required: true },
-          { name: "amount", label: "Amount (৳)", type: "number", required: true },
+          { name: "description", label: "Purpose / payee", required: true },
+          { name: "account", label: "Payment account", type: "select", required: true, options: ["cash", "bank"] },
+          { name: "amount", label: "Amount (৳)", type: "number", required: true, min: 0.01, step: 0.01 },
         ],
-        onCreate: (o) => db.expenses.unshift({ id: "exp-" + Date.now(), voucher: "VCH-2026-0" + (43 + db.expenses.length), ...o, amount: Number(o.amount), status: "posted" }),
+        onCreate: (values) => {
+          const amount = Number(values.amount);
+          if (!Number.isFinite(amount) || amount <= 0) return "Enter an expense amount greater than zero.";
+          if (!values.date || !values.account) return "Choose an expense date and payment account.";
+          const sequence = db.expenses.length + 1;
+          db.expenses.unshift({
+            id: `exp-${Date.now()}`,
+            voucher: `VCH-${values.date.replaceAll("-", "")}-${String(sequence).padStart(3, "0")}`,
+            date: values.date,
+            account: values.account,
+            category: values.category.trim(),
+            description: values.description.trim(),
+            amount,
+            status: "pending",
+            submittedBy: currentRole.email || currentRole.name,
+          });
+          recordAuditEvent("expense_voucher_submitted", `Expense voucher VCH-${values.date.replaceAll("-", "")}-${String(sequence).padStart(3, "0")} submitted for approval`);
+        },
+        rowActions: (expense) => expense.status === "pending"
+          ? canApprove && expense.submittedBy !== (currentRole.email || currentRole.name)
+            ? `<button class="btn btn-primary btn-sm" data-expense-action="approve" data-id="${esc(expense.id)}">Approve &amp; post</button><button class="btn btn-secondary btn-sm" data-expense-action="reject" data-id="${esc(expense.id)}">Reject</button>`
+            : `<span class="badge badge-amber">${canApprove ? "Awaiting independent approval" : "Awaiting approval"}</span>`
+          : `<span class="muted">${expense.status === "posted" ? "Posted to ledger" : esc(expense.status)}</span>`,
+        onMount: (root) => {
+          root.querySelectorAll("[data-expense-action='approve']").forEach((button) => {
+            button.addEventListener("click", () => {
+              const expense = db.expenses.find((item) => item.id === button.dataset.id);
+              if (!expense || expense.status !== "pending") return;
+              openModal(
+                "Approve expense voucher?",
+                `Post ${expense.voucher} for ${money(expense.amount)} to the ${expense.account} ledger? This will record a disbursement and cannot be edited here.`,
+                `<div class="row approval-actions"><button type="button" class="btn btn-outline" id="expense-approve-cancel">Keep pending</button><button type="button" class="btn btn-primary" id="expense-approve-confirm">Approve &amp; post</button></div>`,
+                () => {
+                  $("expense-approve-cancel").onclick = closeModal;
+                  $("expense-approve-confirm").onclick = () => {
+                    if (!canApprove || expense.status !== "pending" || expense.submittedBy === (currentRole.email || currentRole.name)) {
+                      closeModal();
+                      toast("This voucher was already updated or requires approval by another authorized user.", "error");
+                      return;
+                    }
+                    expense.status = "posted";
+                    expense.approvedBy = currentRole.email || currentRole.name;
+                    recordLedgerEntry({
+                      account: expense.account,
+                      direction: "expense",
+                      description: `Expense ${expense.voucher}: ${expense.description}`,
+                      amount: expense.amount,
+                      date: expense.date,
+                    });
+                    recordAuditEvent("expense_voucher_posted", `${expense.voucher} approved and posted to ${expense.account}`);
+                    closeModal();
+                    toast("Expense approved and posted to the ledger.");
+                    renderPage();
+                  };
+                }
+              );
+            });
+          });
+          root.querySelectorAll("[data-expense-action='reject']").forEach((button) => {
+            button.addEventListener("click", () => {
+              const expense = db.expenses.find((item) => item.id === button.dataset.id);
+              if (!expense || expense.status !== "pending") return;
+              openModal(
+                "Reject expense voucher?",
+                `Return ${expense.voucher} to the submitter with a correction reason.`,
+                `<form id="expense-rejection-form" class="stack-sm"><div class="field"><label for="expense-rejection-reason">Reason for rejection</label><textarea id="expense-rejection-reason" required placeholder="Explain what needs correction"></textarea></div><p id="expense-rejection-error" class="field-error hidden" role="alert"></p><div class="row approval-actions"><button type="button" class="btn btn-outline" id="expense-reject-cancel">Keep pending</button><button type="submit" class="btn btn-danger">Reject voucher</button></div></form>`,
+                () => {
+                  $("expense-reject-cancel").onclick = closeModal;
+                  $("expense-rejection-form").onsubmit = (event) => {
+                    event.preventDefault();
+                    const reason = $("expense-rejection-reason").value.trim();
+                    if (!canApprove || expense.status !== "pending" || expense.submittedBy === (currentRole.email || currentRole.name)) {
+                      closeModal();
+                      toast("This voucher was already updated or requires review by another authorized user.", "error");
+                      return;
+                    }
+                    if (!reason) {
+                      $("expense-rejection-error").textContent = "Enter a reason so the submitter knows what to correct.";
+                      $("expense-rejection-error").classList.remove("hidden");
+                      $("expense-rejection-reason").focus();
+                      return;
+                    }
+                    expense.status = "rejected";
+                    expense.rejectionReason = reason;
+                    expense.rejectedBy = currentRole.email || currentRole.name;
+                    recordAuditEvent("expense_voucher_rejected", `${expense.voucher} rejected: ${reason}`);
+                    closeModal();
+                    toast("Expense voucher rejected with a correction reason.");
+                    renderPage();
+                  };
+                }
+              );
+            });
+          });
+        },
       });
     }
 
@@ -2928,10 +4502,10 @@
 
     // COMMUNICATION
     if (currentRoute === "/dashboard/notices") {
-      return renderCrudTable({
+      renderCrudTable({
         eyebrow: "Communication",
         title: "Notices & Circulars",
-        desc: "Publish campus-wide announcements to students, staff, and guardians.",
+        desc: "Draft, publish, and withdraw school portal notices. External email and SMS delivery is not connected.",
         rows: db.notices,
         columns: [
           { key: "title", label: "Announcement", bold: true },
@@ -2939,21 +4513,102 @@
           { key: "status", label: "Status", type: "badge" },
           { key: "body", label: "Message" },
         ],
-        createLabel: policy.canManageNotices ? "Publish Notice" : null,
+        createLabel: policy.canManageNotices ? "Draft Notice" : null,
         createFields: [
           { name: "title", label: "Title", required: true },
           { name: "audience", label: "Audience", type: "select", options: ["all", "staff", "students", "guardians"] },
-          { name: "body", label: "Message", required: true },
+          { name: "body", label: "Message", type: "textarea", required: true },
         ],
-        onCreate: (o) => db.notices.unshift({ id: "not-" + Date.now(), ...o, status: "published" }),
+        onCreate: (values) => {
+          if (db.notices.some((notice) => notice.title.trim().toLowerCase() === values.title.trim().toLowerCase() && notice.status === "draft")) {
+            return "A draft notice with this title already exists.";
+          }
+          db.notices.unshift({ id: `not-${Date.now()}`, ...values, title: values.title.trim(), status: "draft" });
+        },
+        editFields: [
+          { name: "title", label: "Title", required: true },
+          { name: "audience", label: "Audience", type: "select", options: ["all", "staff", "students", "guardians"], required: true },
+          { name: "body", label: "Message", type: "textarea", required: true },
+        ],
+        onUpdate: (notice, values) => {
+          Object.assign(notice, values, { title: values.title.trim() });
+          return null;
+        },
+        rowActions: (notice) => notice.status === "draft"
+          ? `<button type="button" class="btn btn-primary btn-xs" data-publish-notice="${esc(notice.id)}">Publish</button>`
+          : `<button type="button" class="btn btn-outline btn-xs" data-unpublish-notice="${esc(notice.id)}">Withdraw</button>`,
+        onMount: () => {
+          main.querySelectorAll("[data-publish-notice]").forEach((button) => {
+            button.onclick = (event) => {
+              event.stopPropagation();
+              const notice = db.notices.find((item) => item.id === button.dataset.publishNotice);
+              if (!notice || notice.status !== "draft") return;
+              const recipientCount = notice.audience === "all"
+                ? db.students.filter((student) => student.status === "active").length + db.staff.filter((staff) => staff.status === "active").length + db.guardians.length
+                : notice.audience === "students"
+                  ? db.students.filter((student) => student.status === "active").length
+                  : notice.audience === "staff"
+                    ? db.staff.filter((staff) => staff.status === "active").length
+                    : db.guardians.length;
+              openModal(
+                "Publish school notice",
+                "Review the portal audience before publishing.",
+                `<div class="stack-sm"><p><strong>${esc(notice.title)}</strong></p><p>${esc(notice.body)}</p><p class="muted">Audience: ${esc(notice.audience)} · ${recipientCount} demo records. This publishes in the portal only; no email or SMS will be sent.</p><div class="row approval-actions"><button type="button" class="btn btn-outline" id="notice-publish-cancel">Keep draft</button><button type="button" class="btn btn-primary" id="notice-publish-confirm">Publish notice</button></div></div>`,
+                () => {
+                  $("notice-publish-cancel").onclick = closeModal;
+                  $("notice-publish-confirm").onclick = () => {
+                    notice.status = "published";
+                    notice.publishedAt = formatLocalDate();
+                    db.commLogs.unshift({
+                      id: `cl-${Date.now()}`,
+                      channel: "in_app",
+                      recipient: `${notice.audience} audience (${recipientCount} demo records)`,
+                      subject: notice.title,
+                      status: "published",
+                      sentAt: new Date().toLocaleString(),
+                    });
+                    recordAuditEvent("School notice published", `${notice.title} · ${notice.audience}`);
+                    closeModal();
+                    toast("Notice published to the school portal.");
+                    renderPage();
+                  };
+                }
+              );
+            };
+          });
+          main.querySelectorAll("[data-unpublish-notice]").forEach((button) => {
+            button.onclick = (event) => {
+              event.stopPropagation();
+              const notice = db.notices.find((item) => item.id === button.dataset.unpublishNotice);
+              if (!notice || notice.status !== "published") return;
+              openModal(
+                "Withdraw published notice",
+                "The notice will no longer appear on the public school home page.",
+                `<div class="stack-sm"><p>Withdraw <strong>${esc(notice.title)}</strong>?</p><div class="row approval-actions"><button type="button" class="btn btn-outline" id="notice-withdraw-cancel">Keep published</button><button type="button" class="btn btn-danger" id="notice-withdraw-confirm">Withdraw notice</button></div></div>`,
+                () => {
+                  $("notice-withdraw-cancel").onclick = closeModal;
+                  $("notice-withdraw-confirm").onclick = () => {
+                    notice.status = "draft";
+                    delete notice.publishedAt;
+                    recordAuditEvent("School notice withdrawn", notice.title);
+                    closeModal();
+                    toast("Notice withdrawn and returned to drafts.");
+                    renderPage();
+                  };
+                }
+              );
+            };
+          });
+        },
       });
+      return;
     }
 
     if (currentRoute === "/dashboard/communication/log") {
-      return renderCrudTable({
+      renderCrudTable({
         eyebrow: "Communication",
         title: "Delivery Log",
-        desc: "Automated email and SMS dispatch audit history.",
+        desc: "Review delivery history and simulate a message to demo recipients. External email and SMS delivery is not connected.",
         rows: db.commLogs,
         columns: [
           { key: "channel", label: "Channel", type: "badge" },
@@ -2962,14 +4617,74 @@
           { key: "status", label: "Delivery", type: "badge" },
           { key: "sentAt", label: "Dispatched At", type: "mono" },
         ],
+        extraActionsHtml: canManageRoute(currentRole.id, currentRoute)
+          ? `<button type="button" class="btn btn-primary btn-sm" id="compose-demo-message">${svgIcon("plus", 14)} Compose demo message</button>`
+          : "",
+        onMount: () => {
+          if (!$("compose-demo-message")) return;
+          $("compose-demo-message").onclick = () => openModal(
+            "Compose demo message",
+            "Preview only: this records simulated deliveries and never contacts real recipients.",
+            `<form id="compose-demo-form" class="stack-sm">
+              <div class="field"><label for="demo-channel">Channel</label><select id="demo-channel" name="channel" required><option value="email">Email</option><option value="sms">SMS</option></select></div>
+              <div class="field"><label for="demo-recipient">Recipient(s), comma-separated</label><input id="demo-recipient" name="recipients" placeholder="guardian@example.com" required /></div>
+              <div class="field"><label for="demo-subject">Subject / title</label><input id="demo-subject" name="subject" required /></div>
+              <div class="field"><label for="demo-body">Message</label><textarea id="demo-body" name="body" required></textarea></div>
+              <p id="demo-message-error" class="field-error hidden" role="alert"></p>
+              <div class="row approval-actions"><button type="button" class="btn btn-outline" id="demo-message-cancel">Cancel</button><button type="submit" class="btn btn-primary">Simulate delivery</button></div>
+            </form>`,
+            () => {
+              $("demo-message-cancel").onclick = closeModal;
+              $("compose-demo-form").onsubmit = (event) => {
+                event.preventDefault();
+                const form = event.currentTarget;
+                if (!form.reportValidity()) return;
+                const values = Object.fromEntries(new FormData(form).entries());
+                const recipients = values.recipients.split(",").map((recipient) => recipient.trim()).filter(Boolean);
+                const validRecipient = values.channel === "email"
+                  ? (recipient) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)
+                  : (recipient) => /^\+?[0-9 ()-]{7,20}$/.test(recipient) && recipient.replace(/\D/g, "").length >= 7;
+                const errorMessage = !recipients.length
+                  ? "Enter at least one recipient."
+                  : recipients.some((recipient) => !validRecipient(recipient))
+                    ? `Check the ${values.channel === "email" ? "email" : "mobile number"} format for each recipient.`
+                    : null;
+                if (errorMessage) {
+                  const error = $("demo-message-error");
+                  error.textContent = errorMessage;
+                  error.classList.remove("hidden");
+                  error.focus();
+                  return;
+                }
+                const timestamp = new Date().toLocaleString();
+                recipients.forEach((recipient) => {
+                  db.commLogs.unshift({
+                    id: `cl-${Date.now()}-${db.commLogs.length}`,
+                    channel: values.channel,
+                    recipient,
+                    subject: values.subject.trim(),
+                    body: values.body.trim(),
+                    status: "simulated",
+                    sentAt: timestamp,
+                  });
+                });
+                recordAuditEvent("Demo message delivery simulated", `${values.channel} · ${recipients.length} recipient(s)`);
+                closeModal();
+                toast(`${recipients.length} simulated delivery record(s) added; no message was sent.`);
+                renderPage();
+              };
+            }
+          );
+        },
       });
+      return;
     }
 
     if (currentRoute === "/dashboard/communication/templates") {
-      return renderCrudTable({
+      renderCrudTable({
         eyebrow: "Communication",
         title: "Notification Templates",
-        desc: "Event-driven email and SMS notification templates.",
+        desc: "Manage reusable messages and preview simulated delivery. No email or SMS is sent from this demo.",
         rows: db.templates,
         columns: [
           { key: "event", label: "Trigger Event", type: "mono" },
@@ -2977,15 +4692,84 @@
           { key: "subject", label: "Subject Line", bold: true },
           { key: "isActive", label: "Enabled", type: "bool" },
         ],
+        createLabel: canManageRoute(currentRole.id, currentRoute) ? "New Template" : null,
+        createFields: [
+          { name: "event", label: "Trigger event", type: "select", options: ["invoice.issued", "results.published", "attendance.absent", "notice.published"], required: true },
+          { name: "channel", label: "Delivery channel", type: "select", options: ["email", "sms"], required: true },
+          { name: "subject", label: "Subject / message title", required: true },
+          { name: "body", label: "Message body", type: "textarea", required: true },
+        ],
+        onCreate: (values) => {
+          if (db.templates.some((template) => template.event === values.event && template.channel === values.channel)) {
+            return `A ${values.channel} template already exists for ${values.event}. Edit the existing template instead.`;
+          }
+          db.templates.push({ id: `tpl-${Date.now()}`, ...values, isActive: true });
+        },
+        editFields: [
+          { name: "event", label: "Trigger event", type: "select", options: ["invoice.issued", "results.published", "attendance.absent", "notice.published"], required: true },
+          { name: "channel", label: "Delivery channel", type: "select", options: ["email", "sms"], required: true },
+          { name: "subject", label: "Subject / message title", required: true },
+          { name: "body", label: "Message body", type: "textarea", required: true },
+          { name: "isActive", label: "Enabled", type: "boolean", required: true },
+        ],
+        onUpdate: (template, values) => {
+          if (db.templates.some((item) => item.id !== template.id && item.event === values.event && item.channel === values.channel)) {
+            return `A ${values.channel} template already exists for ${values.event}.`;
+          }
+          Object.assign(template, values);
+          return null;
+        },
+        rowActions: (template) => `<button type="button" class="btn btn-outline btn-xs" data-preview-template="${esc(template.id)}">Preview</button><button type="button" class="btn btn-outline btn-xs" data-test-template="${esc(template.id)}" ${template.isActive ? "" : "disabled"}>Simulate test</button>`,
+        onMount: () => {
+          const sampleValues = {
+            guardian_name: "Tariq Rahman",
+            student_name: "Ayaan Rahman",
+            invoice_number: "INV-DEMO-001",
+            amount_due: "৳5,500",
+          };
+          const renderTemplateBody = (template) => template.body.replace(/\{\{([a-z_]+)\}\}/g, (match, key) => sampleValues[key] || match);
+          main.querySelectorAll("[data-preview-template]").forEach((button) => {
+            button.onclick = (event) => {
+              event.stopPropagation();
+              const template = db.templates.find((item) => item.id === button.dataset.previewTemplate);
+              if (!template) return;
+              openModal(
+                `Preview · ${template.subject}`,
+                `${template.event} · ${template.channel} · sample values`,
+                `<div class="card stack-sm"><strong>${esc(template.subject)}</strong><p>${esc(renderTemplateBody(template))}</p><p class="muted">Preview uses sample data. No message is sent.</p></div>`,
+                () => $("modal-close").focus()
+              );
+            };
+          });
+          main.querySelectorAll("[data-test-template]").forEach((button) => {
+            button.onclick = (event) => {
+              event.stopPropagation();
+              const template = db.templates.find((item) => item.id === button.dataset.testTemplate);
+              if (!template?.isActive) return;
+              db.commLogs.unshift({
+                id: `cl-${Date.now()}`,
+                channel: template.channel,
+                recipient: "demo-recipient@example.com",
+                subject: template.subject,
+                status: "simulated",
+                sentAt: new Date().toLocaleString(),
+              });
+              recordAuditEvent("Notification test delivery simulated", `${template.event} · ${template.channel}`);
+              toast("Test delivery added to the log; no message was sent.");
+              renderPage();
+            };
+          });
+        },
       });
+      return;
     }
 
     // ADMIN & SETTINGS
     if (currentRoute === "/dashboard/admin/users") {
-      return renderCrudTable({
+      renderCrudTable({
         eyebrow: "Administration",
         title: "User Accounts",
-        desc: "Provisioned campus user accounts and active session access.",
+        desc: "Preview school roles and demo invitations. Real identity provisioning is not connected.",
         rows: db.users,
         columns: [
           { key: "name", label: "User", type: "person", subKey: "email" },
@@ -2993,7 +4777,90 @@
           { key: "role", label: "Assigned Role", type: "badge" },
           { key: "status", label: "Status", type: "badge" },
         ],
+        createLabel: canManageRoute(currentRole.id, currentRoute) ? "Invite User" : null,
+        createFields: [
+          { name: "name", label: "Full name", required: true },
+          { name: "email", label: "School email", type: "email", required: true },
+          { name: "role", label: "Role", type: "select", options: window.MOCK_ROLES.filter((role) => role.id !== "super_admin").map((role) => role.id), required: true },
+        ],
+        onCreate: (values) => {
+          const email = values.email.trim().toLowerCase();
+          if (db.users.some((user) => user.email.trim().toLowerCase() === email)) return "A school user already uses this email address.";
+          if (!window.MOCK_ROLES.some((role) => role.id === values.role)) return "Choose an available school role.";
+          db.users.push({
+            id: `u-${Date.now()}`,
+            name: values.name.trim(),
+            email,
+            role: values.role,
+            status: "invited",
+            invitationStatus: "not_sent",
+          });
+        },
+        editFields: [
+          { name: "name", label: "Full name", required: true },
+          { name: "email", label: "School email", type: "email", required: true },
+          { name: "role", label: "Role", type: "select", options: window.MOCK_ROLES.filter((role) => role.id !== "super_admin").map((role) => role.id), required: true },
+        ],
+        onUpdate: (displayUser, values) => {
+          const user = db.users.find((item) => item.id === displayUser.id);
+          if (!user) return "This user record no longer exists.";
+          const email = values.email.trim().toLowerCase();
+          if (db.users.some((item) => item.id !== user.id && item.email.trim().toLowerCase() === email)) return "A school user already uses this email address.";
+          if (!window.MOCK_ROLES.some((role) => role.id === values.role)) return "Choose an available school role.";
+          Object.assign(user, values, { name: values.name.trim(), email });
+          return null;
+        },
+        rowActions: (user) => user.status === "invited"
+          ? `<button type="button" class="btn btn-outline btn-xs" data-send-user-invite="${esc(user.id)}">Simulate invite</button>`
+          : user.status === "active"
+            ? `<button type="button" class="btn btn-danger btn-xs" data-disable-user="${esc(user.id)}">Deactivate</button>`
+            : `<span class="muted">Access inactive</span>`,
+        onMount: () => {
+          main.querySelectorAll("[data-send-user-invite]").forEach((button) => {
+            button.onclick = (event) => {
+              event.stopPropagation();
+              const user = db.users.find((item) => item.id === button.dataset.sendUserInvite);
+              if (!user || user.status !== "invited") return;
+              user.invitationStatus = "simulated";
+              user.invitationSentAt = formatLocalDate();
+              db.commLogs.unshift({
+                id: `cl-${Date.now()}`,
+                channel: "email",
+                recipient: user.email,
+                subject: "School account invitation (demo)",
+                status: "simulated",
+                sentAt: new Date().toLocaleString(),
+              });
+              recordAuditEvent("Demo user invitation simulated", `${user.email} · ${user.role}`);
+              toast(`Demo invitation recorded for ${user.email}; no email was sent.`);
+              renderPage();
+            };
+          });
+          main.querySelectorAll("[data-disable-user]").forEach((button) => {
+            button.onclick = (event) => {
+              event.stopPropagation();
+              const user = db.users.find((item) => item.id === button.dataset.disableUser);
+              if (!user || user.status !== "active") return;
+              openModal(
+                "Deactivate demo user",
+                "This removes the account from the active user list in this browser preview.",
+                `<div class="stack-sm"><p>Deactivate <strong>${esc(user.name)}</strong> (${esc(user.email)})?</p><div class="row approval-actions"><button type="button" class="btn btn-outline" id="user-disable-cancel">Cancel</button><button type="button" class="btn btn-danger" id="user-disable-confirm">Deactivate demo access</button></div></div>`,
+                () => {
+                  $("user-disable-cancel").onclick = closeModal;
+                  $("user-disable-confirm").onclick = () => {
+                    user.status = "inactive";
+                    recordAuditEvent("Demo user deactivated", user.email);
+                    closeModal();
+                    toast(`Demo access deactivated for ${user.email}.`);
+                    renderPage();
+                  };
+                }
+              );
+            };
+          });
+        },
       });
+      return;
     }
 
     if (currentRoute === "/dashboard/admin/roles") {
@@ -3013,6 +4880,7 @@
           { key: "menuAccess", label: "Menu Access", type: "mono" },
           { key: "isSystem", label: "System Built-in", type: "bool" },
         ],
+        canEditRows: false,
         createLabel: "New Custom Role",
         createFields: [{ name: "name", label: "Role Key", required: true }, { name: "description", label: "Description" }],
         onCreate: (o) => db.roles.push({ id: "r-" + Date.now(), ...o, isSystem: false }),
@@ -3100,7 +4968,7 @@
             <div class="browser-dots"><span></span><span></span><span></span></div>
             <div class="browser-url">https://perf-school.lvh.me</div>
           </div>
-          <div style="padding:28px 36px;background:#ffffff;color:#0f172a;">
+          <div class="portal-preview-body">
             <div class="between" style="padding-bottom:18px;border-bottom:1px solid #e2e8f0;">
               <div class="row" style="gap:10px;">
                 <div style="width:32px;height:32px;border-radius:7px;background:#ea580c;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;">PS</div>
@@ -3111,9 +4979,9 @@
                 <span style="background:#ea580c;color:#fff;padding:5px 12px;border-radius:6px;font-weight:600;">Admissions Open 2026</span>
               </div>
             </div>
-            <div style="padding:40px 0 32px;max-width:640px;">
+            <div style="padding:32px 0 26px;max-width:640px;">
               <span style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;color:#ea580c;">Academic Session 2026–2027</span>
-              <h1 style="margin:8px 0 12px;font-size:32px;line-height:1.15;color:#0f172a;">${esc(db.school.tagline)}</h1>
+              <h1 style="margin:8px 0 12px;font-size:clamp(22px,4vw,32px);line-height:1.15;color:#0f172a;">${esc(db.school.tagline)}</h1>
               <p style="color:#475569;font-size:14.5px;margin:0 0 20px;">${esc(db.school.address)} &bull; ${esc(db.school.phone)} &bull; ${esc(db.school.email)}</p>
             </div>
             <div class="grid-3" style="padding-top:20px;border-top:1px solid #e2e8f0;">
@@ -3140,19 +5008,100 @@
     }
 
     if (currentRoute === "/dashboard/settings/domains") {
+      const canManageDomains = canManageRoute(currentRole.id, currentRoute);
       return renderCrudTable({
         eyebrow: "Workspace Configuration",
         title: "Custom Domains",
-        desc: "Tenant subdomains, custom CNAMEs, and SSL verification status.",
+        desc: "Manage school hostnames. DNS and SSL actions below are simulated in this browser demo; they do not contact a DNS provider or issue certificates.",
         rows: db.domains,
         columns: [
           { key: "domain", label: "Domain Host", type: "mono" },
-          { key: "status", label: "DNS / SSL", type: "badge" },
+          { key: "status", label: "Demo verification", type: "badge" },
           { key: "isPrimary", label: "Primary Host", type: "bool" },
         ],
-        createLabel: "Add Domain",
+        canEditRows: false,
+        createLabel: canManageDomains ? "Add Domain" : null,
         createFields: [{ name: "domain", label: "Domain", placeholder: "erp.myschool.edu", required: true }],
-        onCreate: (o) => db.domains.push({ id: "dom-" + Date.now(), ...o, status: "pending", isPrimary: false }),
+        onCreate: (values) => {
+          const domain = values.domain.trim().toLowerCase();
+          if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain)) {
+            return "Enter a hostname only, such as erp.myschool.edu. Do not include a scheme, port, path, or wildcard.";
+          }
+          if (db.domains.some((item) => item.domain.toLowerCase() === domain)) return "That hostname is already in this school workspace.";
+          db.domains.push({
+            id: `dom-${Date.now()}`,
+            domain,
+            status: "pending",
+            isPrimary: false,
+            verificationToken: `school-verify-${Date.now().toString(36)}`,
+            cnameTarget: `${db.school.slug}.school-erp.example`,
+          });
+          recordAuditEvent("custom_domain_added", domain);
+        },
+        rowActions: (domain) => {
+          if (!canManageDomains) return "";
+          if (domain.status === "pending") return `<button type="button" class="btn btn-outline btn-xs" data-domain-action="verify" data-id="${esc(domain.id)}">Review setup</button>`;
+          if (domain.status === "verified" && !domain.isPrimary) return `<button type="button" class="btn btn-outline btn-xs" data-domain-action="primary" data-id="${esc(domain.id)}">Set primary</button>`;
+          return domain.isPrimary ? `<span class="badge badge-green">Primary</span>` : `<span class="muted">Verified</span>`;
+        },
+        onMount: (root) => {
+          root.querySelectorAll("[data-domain-action='verify']").forEach((button) => {
+            button.onclick = () => {
+              const domain = db.domains.find((item) => item.id === button.dataset.id);
+              if (!canManageDomains || !domain || domain.status !== "pending") return;
+              domain.verificationToken ||= `school-verify-${Date.now().toString(36)}`;
+              domain.cnameTarget ||= `${db.school.slug}.school-erp.example`;
+              openModal(
+                "Review domain setup",
+                "The following DNS values are demo placeholders. This button will simulate verification only; connect a DNS provider before using a real school domain.",
+                `<div class="stack-sm"><p><strong>Hostname</strong><br><span class="code-pill">${esc(domain.domain)}</span></p><p><strong>Demo CNAME target</strong><br><span class="code-pill">${esc(domain.cnameTarget)}</span></p><p><strong>Demo TXT token</strong><br><span class="code-pill">${esc(domain.verificationToken)}</span></p><div class="row approval-actions"><button type="button" class="btn btn-outline" id="domain-verify-cancel">Cancel</button><button type="button" class="btn btn-primary" id="domain-verify-confirm">Simulate successful check</button></div></div>`,
+                () => {
+                  $("domain-verify-cancel").onclick = closeModal;
+                  $("domain-verify-confirm").onclick = () => {
+                    if (!canManageDomains || domain.status !== "pending") {
+                      closeModal();
+                      toast("This domain was already updated or your role can no longer manage it.", "error");
+                      return;
+                    }
+                    domain.status = "verified";
+                    domain.sslStatus = "demo_issued";
+                    domain.verifiedAt = formatLocalDate();
+                    recordAuditEvent("custom_domain_demo_verified", domain.domain);
+                    closeModal();
+                    toast("Demo domain marked verified. No external DNS or SSL check was performed.");
+                    renderPage();
+                  };
+                }
+              );
+            };
+          });
+          root.querySelectorAll("[data-domain-action='primary']").forEach((button) => {
+            button.onclick = () => {
+              const domain = db.domains.find((item) => item.id === button.dataset.id);
+              if (!canManageDomains || !domain || domain.status !== "verified") return;
+              openModal(
+                "Set primary school domain?",
+                `Make ${domain.domain} the primary hostname in this local demo?`,
+                `<div class="row approval-actions"><button type="button" class="btn btn-outline" id="domain-primary-cancel">Cancel</button><button type="button" class="btn btn-primary" id="domain-primary-confirm">Set as primary</button></div>`,
+                () => {
+                  $("domain-primary-cancel").onclick = closeModal;
+                  $("domain-primary-confirm").onclick = () => {
+                    if (!canManageDomains || domain.status !== "verified") {
+                      closeModal();
+                      toast("Only a verified demo domain can be made primary.", "error");
+                      return;
+                    }
+                    db.domains.forEach((item) => { item.isPrimary = item.id === domain.id; });
+                    recordAuditEvent("custom_domain_demo_primary_changed", domain.domain);
+                    closeModal();
+                    toast("Primary domain updated in the local demo.");
+                    renderPage();
+                  };
+                }
+              );
+            };
+          });
+        },
       });
     }
 
@@ -3180,6 +5129,38 @@
             <button class="btn btn-outline btn-sm" id="dl-led-csv">${svgIcon("download", 14)} Export Ledger CSV</button>
           </div>
         </div>`;
+      if (currentRole.id === "admin" || currentRole.id === "super_admin") {
+        main.insertAdjacentHTML("beforeend", `
+          <div class="card stack-sm" style="margin-top:18px;">
+            <strong>Reset pitch demo</strong>
+            <p class="muted">Restore the seeded school data in this browser. Export a backup first if you need to keep your demo changes.</p>
+            <button class="btn btn-danger btn-sm" id="reset-demo-data">Reset browser demo data</button>
+          </div>`);
+        $("reset-demo-data").onclick = () => openModal(
+          "Reset browser demo data",
+          "This removes saved changes from this browser and restores the original sample school records.",
+          `<div class="stack-sm">
+            <p>This action cannot be undone. Download a JSON backup first if you need to keep your current demo changes.</p>
+            <div class="row approval-actions">
+              <button type="button" class="btn btn-outline" id="reset-demo-cancel">Cancel</button>
+              <button type="button" class="btn btn-danger" id="reset-demo-confirm">Reset and reload</button>
+            </div>
+          </div>`,
+          () => {
+            $("reset-demo-cancel").onclick = closeModal;
+            $("reset-demo-confirm").onclick = () => {
+              try {
+                window.localStorage.removeItem(DB_STORAGE_KEY);
+                window.location.reload();
+              } catch (error) {
+                console.error("Could not reset the browser's saved school demo data.", error);
+                toast("The saved demo data could not be reset in this browser.", "error");
+                closeModal();
+              }
+            };
+          }
+        );
+      }
 
       $("dl-export").onclick = () => {
         const blob = new Blob([JSON.stringify(db, null, 2)], { type: "application/json" });

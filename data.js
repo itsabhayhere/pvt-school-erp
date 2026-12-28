@@ -208,9 +208,9 @@ window.DB = {
     "st-5": "absent",
   },
   registers: [
-    { className: "Class 10", sectionName: "Section A", status: "submitted", present: 48, absent: 2, submittedAt: "2026-12-17 08:20" },
-    { className: "Class 10", sectionName: "Section B", status: "submitted", present: 47, absent: 3, submittedAt: "2026-12-17 08:25" },
-    { className: "Class 9", sectionName: "Section A", status: "pending", present: 0, absent: 0, submittedAt: null },
+    { className: "Class 10", sectionName: "Section A", date: "2026-12-17", status: "submitted", present: 48, absent: 2, submittedAt: "2026-12-17 08:20" },
+    { className: "Class 10", sectionName: "Section B", date: "2026-12-17", status: "submitted", present: 47, absent: 3, submittedAt: "2026-12-17 08:25" },
+    { className: "Class 9", sectionName: "Section A", date: "2026-12-17", status: "pending", present: 0, absent: 0, submittedAt: null },
   ],
   leaves: [
     { id: "lv-1", student: "Rafiul Islam", fromDate: "2026-12-18", toDate: "2026-12-19", reason: "Family wedding", status: "pending" },
@@ -294,8 +294,8 @@ window.DB = {
     },
   ],
   grading: [
-    { id: "gr-1", name: "National 5.0 GPA Scale", maxGpa: "5.00", isDefault: true, isActive: true },
-    { id: "gr-2", name: "4.0 GPA International", maxGpa: "4.00", isDefault: false, isActive: true },
+    { id: "gr-1", name: "National 5.0 GPA Scale", maxGpa: "5.00", isDefault: true, isActive: true, bands: [{ grade: "A+", minScore: 80, gpa: 5 }, { grade: "A", minScore: 70, gpa: 4 }, { grade: "A-", minScore: 60, gpa: 3.5 }, { grade: "B", minScore: 50, gpa: 3 }, { grade: "C", minScore: 40, gpa: 2 }, { grade: "D", minScore: 33, gpa: 1 }, { grade: "F", minScore: 0, gpa: 0 }] },
+    { id: "gr-2", name: "4.0 GPA International", maxGpa: "4.00", isDefault: false, isActive: true, bands: [{ grade: "A", minScore: 85, gpa: 4 }, { grade: "B", minScore: 70, gpa: 3 }, { grade: "C", minScore: 55, gpa: 2 }, { grade: "D", minScore: 40, gpa: 1 }, { grade: "F", minScore: 0, gpa: 0 }] },
   ],
   imports: [
     { id: "imp-1", type: "students", status: "committed", totalRows: 5000, validRows: 5000, createdAt: "2026-12-16" },
@@ -316,6 +316,8 @@ window.DB = {
     { id: "emp-1", employeeNumber: "EMP-001", fullName: "Dr. Ayesha Khan", email: "perf-principal@perf.test", department: "Administration", designation: "Principal", status: "active" },
     { id: "emp-2", employeeNumber: "EMP-002", fullName: "Rahim Uddin", email: "perf-teacher@perf.test", department: "Mathematics", designation: "Senior Teacher", status: "active" },
     { id: "emp-3", employeeNumber: "EMP-003", fullName: "Nadia Islam", email: "perf-accountant@perf.test", department: "Accounts", designation: "Chief Accountant", status: "active" },
+    { id: "emp-4", employeeNumber: "EMP-004", fullName: "Farhana Akter", email: "farhana.akter@perf-school.edu", department: "English", designation: "Teacher", status: "active" },
+    { id: "emp-5", employeeNumber: "EMP-005", fullName: "Kamrul Hasan", email: "kamrul.hasan@perf-school.edu", department: "Science", designation: "Teacher", status: "active" },
   ],
   departments: [
     { id: "dep-1", name: "Mathematics", code: "MATH", isActive: true },
@@ -346,14 +348,17 @@ window.DB = {
     { id: "adj-2", type: "discount", student: "Meher Afroz", amount: 1500, reason: "Merit scholarship", status: "approved" },
   ],
   expenses: [
-    { id: "exp-1", voucher: "VCH-2026-041", category: "Utilities", description: "December Electricity Bill", amount: 18500, status: "posted" },
-    { id: "exp-2", voucher: "VCH-2026-042", category: "Supplies", description: "Whiteboard Markers & Paper", amount: 4200, status: "posted" },
+    { id: "exp-1", voucher: "VCH-2026-041", date: "2026-12-05", account: "bank", category: "Utilities", description: "December Electricity Bill", amount: 18500, status: "posted" },
+    { id: "exp-2", voucher: "VCH-2026-042", date: "2026-12-12", account: "cash", category: "Supplies", description: "Whiteboard Markers & Paper", amount: 4200, status: "posted" },
+    { id: "exp-3", voucher: "VCH-2026-043", date: "2026-12-15", account: "bank", category: "Maintenance", description: "Classroom electrical repair", amount: 3200, status: "pending", submittedBy: "perf-accountant@perf.test" },
   ],
   ledger: [
     { id: "led-1", date: "2026-12-05", direction: "income", account: "cash", description: "Fee Receipt RCPT-2026-1963", amount: 5500, balanceAfter: 125500 },
-    { id: "led-2", date: "2026-12-10", direction: "income", account: "bank", description: "Fee Receipt RCPT-2026-1964", amount: 2500, balanceAfter: 482500 },
+    { id: "led-2", date: "2026-12-10", direction: "income", account: "bank", description: "Fee Receipt RCPT-2026-1964", amount: 2500, balanceAfter: 464000 },
     { id: "led-3", date: "2026-12-12", direction: "expense", account: "cash", description: "Supplies VCH-2026-042", amount: 4200, balanceAfter: 121300 },
+    { id: "led-4", date: "2026-12-05", direction: "expense", account: "bank", description: "Utilities VCH-2026-041", amount: 18500, balanceAfter: 461500 },
   ],
+  ledgerOpeningBalances: { cash: 120000, bank: 480000, mobile_wallet: 0 },
   notices: [
     { id: "not-1", title: "Winter Break Schedule 2026", audience: "all", status: "published", body: "School will remain closed from Dec 25 to Dec 31 for Winter Break." },
     { id: "not-2", title: "Annual Report Cards Published", audience: "guardians", status: "published", body: "Parents can now view and print Annual Examination 2026 report cards." },
@@ -363,8 +368,8 @@ window.DB = {
     { id: "cl-2", channel: "sms", recipient: "+8801711556677", subject: "Fee Reminder INV-202612-002", status: "sent", sentAt: "2026-12-15 09:30" },
   ],
   templates: [
-    { id: "tpl-1", event: "invoice.issued", channel: "email", subject: "New Fee Invoice Available", isActive: true },
-    { id: "tpl-2", event: "results.published", channel: "email", subject: "Exam Results & Report Card Ready", isActive: true },
+    { id: "tpl-1", event: "invoice.issued", channel: "email", subject: "New Fee Invoice Available", body: "Hello {{guardian_name}}, the fee invoice {{invoice_number}} for {{student_name}} is ready. Amount due: {{amount_due}}.", isActive: true },
+    { id: "tpl-2", event: "results.published", channel: "email", subject: "Exam Results & Report Card Ready", body: "Hello {{guardian_name}}, the report card for {{student_name}} is now available in the school portal.", isActive: true },
   ],
   users: [
     { id: "u-1", name: "Perf Owner", email: "perf-owner@perf.test", role: "admin", status: "active" },
@@ -388,6 +393,6 @@ window.DB = {
   ],
   domains: [
     { id: "dom-1", domain: "perf-school.lvh.me", status: "verified", isPrimary: true },
-    { id: "dom-2", domain: "portal.perfschool.edu", status: "pending", isPrimary: false },
+    { id: "dom-2", domain: "portal.perfschool.edu", status: "pending", isPrimary: false, verificationToken: "school-verify-demo-2026", cnameTarget: "perf-school.school-erp.example" },
   ],
 };
